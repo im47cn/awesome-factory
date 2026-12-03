@@ -4,6 +4,8 @@
 
 阶段：classify → skill-discovery → design-analysis → requirement → clarification → spec → spec-review → preflight → implement → review → verify。requirement 提取证据和行为候选，clarification 只负责把候选确认成规则或问题，Spec 独立审查通过后才允许进入实施。未知业务规则、环境缺口和审查阻断有各自 pending 状态。只做 local-mock 不取消冻结 Spec 的真实环境必验项。
 
+跨仓同一需求的版本、契约、子任务和联合验收关联见 [跨仓协作开发与交付记录](coordinated-development.md)。
+
 ## 接入与升级
 
 新项目：先准备 Git、Python 3.10+、Node >=24.19.0、项目固定 pnpm/依赖、OMP 及 awesome-rules，执行：

@@ -1119,7 +1119,7 @@ class Attempt:
             outputs = {}
             for name in STAGE_OUTPUTS.get(stage, []):
                 try:
-                    target = self.snapshot(name, "outputs")
+                    target = self.snapshot(name, 'outputs/' + stage)
                 except ValueError as exc:
                     if status in {'completed', 'passed', 'unavailable'}:
                         raise
@@ -1133,7 +1133,7 @@ class Attempt:
                                         "runtime_lock_sha256": self.runtime_lock_sha256,
                                         "workflow_capabilities": self.capabilities,
                                         "stage": stage, "attempt_id": self.id, "request_sha256": self.request_sha256,
-                                        "outputs": outputs, "artifact_dir": str(self.directory / "outputs")}
+                                        "outputs": outputs, "artifact_dir": str(self.directory / 'outputs' / stage)}
                 if stage in {"implement", "review"}:
                     self.receipts[stage]["source_sha256"] = source_digest()
                 write_json(self.receipts_path, self.receipts)
@@ -1142,7 +1142,7 @@ class Attempt:
             if artifact:
                 path = Path(artifact)
                 if path.parent == self.task:
-                    saved = self.snapshot(path.name, "outputs")
+                    saved = self.snapshot(path.name, 'outputs/' + stage)
                     if saved:
                         extra = {**extra, key: str(saved)}
         self.save_state("running", resume_from=self.stage)
@@ -1838,9 +1838,9 @@ def spec_review_feedback(attempt, protected: dict | None = None) -> dict | None:
         context = context.resolve()
         # Revalidate against the immutable original input/output and context,
         # not a few self-asserted report headers. Pending reviews have no pass to inherit.
-        if read(context.parent/'outputs/spec-review-result.json') != raw:
+        if read(context.parent/'outputs/spec-review/spec-review-result.json') != raw:
             raise ValueError('Spec 审查反馈与原始归档输出不匹配')
-        original = json.loads(read(context.parent/'outputs/spec-review-input.json'))
+        original = json.loads(read(context.parent/'outputs/spec-review/spec-review-input.json'))
         if (not isinstance(original, dict) or original.get('schema') != 'factory-local/spec-review-input/1'
                 or original.get('workflow_version') != WORKFLOW_VERSION
                 or original.get('task_id') != owner or original.get('request_sha256') != attempt.request_sha256

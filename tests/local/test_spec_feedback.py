@@ -17,7 +17,7 @@ class SpecFeedbackTests(FactoryCase):
         self.initialize()
         report = json.loads((self.task/'spec-review-result.json').read_text())
         context = Path(report['context'])
-        expected = json.loads((context.parent/'outputs/spec-review-input.json').read_text())
+        expected = json.loads((context.parent/'outputs/spec-review/spec-review-input.json').read_text())
         expected.pop('context'); expected.pop('manifest')
         if gap:
             report['acceptance'][0].update(verdict='gap', reason='Missing protected-file evidence')
@@ -30,7 +30,7 @@ class SpecFeedbackTests(FactoryCase):
             report['findings'][0]['status'] = 'approved'
         checked = runner.validate_spec_review(expected, report, context, ['RQ-1'], ['CL-1'], ['AC-1'])
         runner.write_json(self.task/'spec-review-result.json', checked)
-        archived = context.parent/'outputs/spec-review-result.json'
+        archived = context.parent/'outputs/spec-review/spec-review-result.json'
         runner.write_json(archived, checked)
         return checked, archived
 
