@@ -82,6 +82,7 @@ jacoco_sourcefile_lines() {
   local report=$1 pkg=$2 sf=$3
   [ -r "$report" ] || return 2
   sed 's/></>\n</g' "$report" 2>/dev/null | awk -v pkg="$pkg" -v sf="$sf" '
+    /^<report[ >]/ { seen_report = 1 }
     /^<package name="/ { p = index($0, "name=\"" pkg "\"") > 0; next }
     p && /^<sourcefile name="/ && index($0, "name=\"" sf "\"") > 0 {
       found = 1
@@ -92,7 +93,7 @@ jacoco_sourcefile_lines() {
     in_sf && /^<line nr="/ {
       if (match($0, /nr="[0-9]+"/)) print substr($0, RSTART + 4, RLENGTH - 5)
     }
-    END { if (!found) exit 4 }
+    END { if (!seen_report) exit 2; if (!found) exit 4 }
   '
 }
 
