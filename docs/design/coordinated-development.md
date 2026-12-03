@@ -289,3 +289,11 @@ artifacts/factory-local/customer-api-r1/
 ```
 
 `stage-receipts.json` 中每个阶段的 `artifact_dir` 指向 `attempts/<attempt-id>/outputs/<stage>`。按阶段隔离可避免同名文件在后续阶段覆盖较早快照；投影同时核对阶段收据、manifest、当前文件与归档摘要。旧的扁平 `outputs/` 收据不迁移、不重写、不自动视为新布局有效，应保留历史并按当前运行时从所需阶段重新执行；前置收据不兼容时从 classify 重跑。
+
+### Spec 校验失败后如何恢复
+
+子任务因 Spec 内容校验失败时，可在该业务仓沿用相同任务名、需求文件和原授权范围运行 `--resume --only-stage spec`。如果上次失败归档与本次 Spec 输入一致，运行器会为可识别的错误生成 `attempts/<本次尝试>/spec-validation-feedback.json`。例如，人工验证步骤误写成单个字符串时，文件会指出需要修改的 `verification[i].steps`。验收项引用无效需求编号时，文件会指出对应的 `acceptance[i].requirement_ids`，并列出本轮有效的需求行为编号。当上次有内容校验报告，而绑定的源码或其他 Spec 输入已变化，恢复会在调用模型前停止，并保留原失败记录。核对变化后，可显式使用 `--from-stage spec --only-stage spec` 按当前输入重算。修正后的 Spec 仍须重新通过内容校验。独立审查的结果另见 `spec-review-result.json`。
+
+### 如何核对源码完整性收据
+
+Spec 中的 `executor: source-integrity` 表示计划执行源码完整性检查。执行后，`verification-result.json` 用 `executor_selector` 保留该选择，用 `executor` 记录实际收据签发者。原生检查的签发者为 `factory-source-integrity`。如遇旧格式摘要，父任务仅对当前验证尝试中与 Spec 对应的原生完整性归档识别旧名称，并核对原始收据、证据文件及其摘要。该检查覆盖源码变更范围。业务行为和测试环境验收各自使用对应的证据。

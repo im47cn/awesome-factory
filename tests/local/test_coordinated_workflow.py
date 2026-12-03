@@ -42,9 +42,12 @@ def model(*args):
             **inputs, 'schema': 'factory-local/spec-contract/2', 'goal': 'value becomes 2',
             'scope': {'allowed_files': ['src/allowed.ts'], 'non_goals': ['No other source edits']},
             'acceptance': [{'id': 'AC-1', 'criterion': 'value is 2', 'requirement_ids': ['RQ-1'],
-                            'clarification_ids': ['CL-1'], 'verification_ids': ['V-C']}],
+                            'clarification_ids': ['CL-1'], 'verification_ids': ['V-C', 'V-I']}],
             'verification': [{'id': 'V-C', 'kind': 'command',
                               'argv': case.config['verification_commands'][0]['argv'],
+                              'environment': 'local', 'required': True, 'status': 'NOT_RUN'},
+                             {'id': 'V-I', 'kind': 'manual', 'evidence_type': 'integrity',
+                              'executor': 'source-integrity', 'steps': ['Check changes against the allowed scope'],
                               'environment': 'local', 'required': True, 'status': 'NOT_RUN'}],
             'external_requirements': []}
         runner.write_json(case.task / 'spec-contract.json', case.contract)
@@ -152,6 +155,10 @@ class CoordinatedWorkflowTests(unittest.TestCase):
                 verification = json.loads((task / 'verification-result.json').read_text())
                 self.assertEqual(verification['verification'][0]['exit_code'], 0)
                 self.assertTrue(verification['verification'][0]['executed'])
+                integrity = next(check for check in verification['verification'] if check['id'] == 'V-I')
+                self.assertEqual(integrity['status'], 'passed')
+                self.assertEqual(integrity['executor_selector'], 'source-integrity')
+                self.assertEqual(integrity['executor'], 'factory-source-integrity')
                 self.assertTrue(Path(receipts['verify']['artifact_dir']).is_dir())
                 self.assertNotEqual(receipts['spec']['attempt_id'], receipts['verify']['attempt_id'])
                 old_ids[name] = child['binding']['task_id']

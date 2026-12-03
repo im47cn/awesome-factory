@@ -1,4 +1,6 @@
 """Repair feedback uses validator-accepted reports and immutable source bindings."""
+from contextlib import redirect_stderr
+import io
 import json
 from pathlib import Path
 import shutil
@@ -12,6 +14,167 @@ from support import runner
 
 
 class SpecFeedbackTests(FactoryCase):
+    def failed_spec(self):
+        self.initialize()
+        self.good_contract = json.loads((self.task/'spec-contract.json').read_text())
+        self.good_spec = (self.task/'spec.md').read_text()
+        broken = json.loads(json.dumps(self.good_contract))
+        broken['verification'][1]['steps'] = 'single string'
+        broken['acceptance'][0]['requirement_ids'] = ['wrong-id']
+        broken['scope']['allowed_files'].append('../INJECT_ARBITRARY_TEXT')
+        self.cli = ['--task', 'original', '--request-file', str(self.request), '--only-stage', 'spec']
+
+        def generate(*_):
+            (self.task/'spec.md').write_text(self.good_spec)
+            runner.write_json(self.task/'spec-contract.json', broken)
+            return subprocess.CompletedProcess([], 0, '', '')
+
+        with patch.object(runner, 'omp', side_effect=generate):
+            self.assertEqual(runner.main([*self.cli, '--from-stage', 'spec']), 2)
+        state = runner.object_file(self.task/'run-state.json')
+        self.assertEqual((state['stage'], state['status']), ('spec', 'failed'))
+        self.assertNotIn('spec', runner.object_file(self.task/'stage-receipts.json'))
+        return Path(state['artifact_dir'])
+
+    def test_cli_resume_repairs_semantic_failures_using_only_same_attempt_diagnostics(self):
+        prior = self.failed_spec()
+        with_feedback = []
+        def repair(stage, prompt, *_):
+            self.assertEqual(stage, 'spec')
+            feedback = runner.ACTIVE_ATTEMPT.get().directory/'spec-validation-feedback.json'
+            self.assertIn(str(feedback), prompt)
+            record = runner.object_file(feedback)
+            self.assertEqual(record['originating_attempt_id'], prior.name)
+            self.assertEqual(record['diagnostics'], [
+                {'field': 'verification[1].steps', 'code': 'manual_steps_string_array', 'item_id': 'V-M'},
+                {'field': 'acceptance[0].requirement_ids', 'code': 'unknown_requirement_ids', 'item_id': 'AC-1'}])
+            self.assertEqual(record['other_error_count'], 2)
+            self.assertEqual(record['requirement_ids'], ['RQ-1'])
+            self.assertNotIn('INJECT_ARBITRARY_TEXT', feedback.read_text() + prompt)
+            self.assertFalse((feedback.parent/'spec-review-feedback.json').exists())
+            with_feedback.append(feedback)
+            (self.task/'spec.md').write_text(self.good_spec)
+            runner.write_json(self.task/'spec-contract.json', self.good_contract)
+            return subprocess.CompletedProcess([], 0, '', '')
+        with patch.object(runner, 'omp', side_effect=repair):
+            self.assertEqual(runner.main([*self.cli, '--resume']), 0)
+        self.assertEqual(len(with_feedback), 1)
+        self.assertEqual(runner.object_file(self.task/'spec-validation.json')['status'], 'passed')
+        self.assertNotIn('spec-review', runner.object_file(self.task/'stage-receipts.json'))
+
+    def test_validation_feedback_ignores_ineligible_or_unbound_history(self):
+        prior = self.failed_spec()
+        state = runner.object_file(self.task/'run-state.json')
+        for override in ({'status': 'passed'}, {'stage': 'spec-review'}, {'task_id': 'another-task'},
+                         {'workflow_version': 'another-version'}, {'request_sha256': 'another-request'}):
+            with self.subTest(override=override):
+                self.assertIsNone(runner.spec_validation_feedback(self.task, self.request, {**state, **override}, {}))
+        manifest_file = prior/'manifest.json'
+        manifest = runner.object_file(manifest_file)
+        report = prior/'partial/spec-validation.json'
+        original_report = runner.object_file(report)
+        with self.subTest('model failed before validator'):
+            report.unlink()
+            del manifest['files']['partial/spec-validation.json']
+            runner.write_json(manifest_file, manifest)
+            self.assertIsNone(runner.spec_validation_feedback(self.task, self.request, state, {}))
+        for incomplete in ({**original_report, 'status': 'passed'}, {'schema': original_report['schema'],
+                           'status': 'blocked', 'errors': ['precondition failed before validation']}):
+            with self.subTest(report=incomplete):
+                runner.write_json(report, incomplete)
+                manifest['files']['partial/spec-validation.json'] = runner.digest(report)
+                runner.write_json(manifest_file, manifest)
+                self.assertIsNone(runner.spec_validation_feedback(self.task, self.request, state, {}))
+        for invalid in (42, {'verification': None, 'acceptance': 2}):
+            with self.subTest(contract=invalid):
+                contract = prior/'partial/spec-contract.json'
+                runner.write_json(contract, invalid)
+                digest = runner.digest(contract)
+                runner.write_json(report, {**original_report, 'contract_sha256': digest,
+                                           'errors': ['unexpected content']})
+                manifest['files'].update({'partial/spec-contract.json': digest,
+                                          'partial/spec-validation.json': runner.digest(report)})
+                runner.write_json(manifest_file, manifest)
+                record = runner.spec_validation_feedback(self.task, self.request, state, {})
+                self.assertEqual((record['diagnostics'], record['other_error_count']), ([], 1))
+        with self.subTest('untrusted legacy item ID is excluded from feedback'):
+            unsafe = 'DO NOT COPY THIS ID'
+            runner.write_json(contract, {'verification': [{'id': unsafe}]})
+            digest = runner.digest(contract)
+            runner.write_json(report, {**original_report, 'contract_sha256': digest,
+                                       'errors': [f'{unsafe}: 缺少人工验证步骤']})
+            manifest['files'].update({'partial/spec-contract.json': digest,
+                                      'partial/spec-validation.json': runner.digest(report)})
+            runner.write_json(manifest_file, manifest)
+            record = runner.spec_validation_feedback(self.task, self.request, state, {})
+            self.assertEqual(record['diagnostics'],
+                             [{'field': 'verification[0].steps', 'code': 'manual_steps_string_array'}])
+            self.assertNotIn(unsafe, json.dumps(record))
+
+    def test_validation_feedback_rejects_tampered_archive(self):
+        prior = self.failed_spec()
+        state = runner.object_file(self.task/'run-state.json')
+        for override, message in (({'attempt_id': '../escape'}, 'attempt_id 无效'),
+                                  ({'reason': 'rewritten failure'}, '恢复状态不一致')):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, message):
+                runner.spec_validation_feedback(self.task, self.request, {**state, **override}, {})
+        manifest_file = prior/'manifest.json'
+        manifest = runner.object_file(manifest_file)
+        runner.write_json(manifest_file, {**manifest, 'task_id': 'different'})
+        with self.assertRaisesRegex(ValueError, '归档身份不匹配'):
+            runner.spec_validation_feedback(self.task, self.request, state, {})
+        runner.write_json(manifest_file, manifest)
+        path = prior/'partial/spec-validation.json'
+        report = runner.object_file(path)
+        path.unlink()
+        path.symlink_to(self.task/'spec-validation.json')
+        with self.assertRaisesRegex(ValueError, '符号链接'):
+            runner.spec_validation_feedback(self.task, self.request, state, {})
+        path.unlink()
+        runner.write_json(path, {**report, 'contract_sha256': 'rewritten'})
+        with self.assertRaisesRegex(ValueError, '摘要已改变'):
+            runner.spec_validation_feedback(self.task, self.request, state, {})
+        manifest['files']['partial/spec-validation.json'] = runner.digest(path)
+        runner.write_json(manifest_file, manifest)
+        with self.assertRaisesRegex(ValueError, '未绑定原始失败产物'):
+            runner.spec_validation_feedback(self.task, self.request, state, {})
+        del manifest['files']['partial/spec-validation.json']
+        runner.write_json(manifest_file, manifest)
+        with self.assertRaisesRegex(ValueError, '缺少归档清单记录'):
+            runner.spec_validation_feedback(self.task, self.request, state, {})
+
+    def test_cli_repeated_resume_rejects_source_drift_or_tampering_until_explicit_restart(self):
+        prior = self.failed_spec()
+        path = prior/'partial/spec-validation.json'
+        original = path.read_bytes()
+        state = (self.task/'run-state.json').read_bytes()
+        for cause, message in (('archive', '摘要已改变'), ('source', '原 Spec 输入已变化')):
+            with self.subTest(cause=cause):
+                if cause == 'archive':
+                    path.write_text('{}')
+                else:
+                    path.write_bytes(original)
+                    self.write('src/unrelated.ts', 'export const edited = true')
+                for _ in range(2):
+                    errors = io.StringIO()
+                    with patch.object(runner, 'omp') as model, redirect_stderr(errors):
+                        self.assertEqual(runner.main([*self.cli, '--resume']), 2)
+                    model.assert_not_called()
+                    self.assertIn(message, errors.getvalue())
+                    self.assertIn('--from-stage spec', errors.getvalue())
+                    self.assertEqual((self.task/'run-state.json').read_bytes(), state)
+        def fresh(stage, prompt, *_):
+            self.assertEqual(stage, 'spec')
+            self.assertNotIn('spec-validation-feedback.json', prompt)
+            (self.task/'spec.md').write_text(self.good_spec)
+            # As in a live run, let Factory bind the current version and hashes.
+            self.good_contract.pop('source_sha256')
+            runner.write_json(self.task/'spec-contract.json', self.good_contract)
+            return subprocess.CompletedProcess([], 0, '', '')
+        with patch.object(runner, 'omp', side_effect=fresh):
+            self.assertEqual(runner.main([*self.cli, '--from-stage', 'spec']), 0)
+        self.assertEqual(runner.object_file(self.task/'spec-validation.json')['status'], 'passed')
+
     def validated_report(self, gap=True, extra=False):
         # Real builder + validator, fixture OMP; preserve frozen context/outputs.
         self.initialize()

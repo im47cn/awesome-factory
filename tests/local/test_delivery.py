@@ -222,6 +222,75 @@ class DeliveryTests(unittest.TestCase):
         self.replace_output('verify', path.name, original); self.save()
         self.assertEqual(self.assess()['status'], 'blocked')
 
+    def integrity_result(self, *, issuer='factory-source-integrity', archive_name='integrity-evidence',
+                         evidence_type='integrity'):
+        from runtime.local.acceptance import evidence_request, read_evidence, summarize
+
+        planned = {'id': 'V-I', 'kind': 'manual', 'environment': 'local', 'required': True,
+                   'evidence_type': evidence_type, 'executor': 'source-integrity', 'status': 'NOT_RUN'}
+        self.plan = [planned]
+        contract = {'verification': self.plan, 'acceptance': [{'id': 'AC-1', 'verification_ids': ['V-I']}]}
+        self.replace_output('spec', 'spec-contract.json', contract)
+        expected = evidence_request(self.task, self.binding['task_id'], self.binding['request_sha256'],
+                                    self.source, contract)
+        source = self.attempt / 'integrity'
+        proof = source / 'source-integrity.json'
+        self.write(proof, {'status': 'passed'})
+        original = source / 'receipt.json'
+        self.write(original, {**expected, 'executor': issuer, 'checks': [
+            {'id': 'V-I', 'environment': 'local', 'status': 'passed',
+             'artifacts': [{'path': proof.name, 'sha256': self.sha(proof)}]}]})
+        checked, error = read_evidence(expected, original, self.attempt / archive_name)
+        self.assertIsNone(error)
+        summary = summarize(contract, checked, quality_passed=True, visual_status='not_required', needs_browser=False)
+        return {**expected, **summary, 'attempt_id': self.state['attempt_id']}
+
+    def project_integrity(self, summary):
+        self.replace_output('verify', 'verification-result.json', summary)
+        self.save()
+        return self.assess()
+
+    def test_native_integrity_archive_preserves_selector_and_actual_executor(self):
+        summary = self.integrity_result()
+        row = summary['verification'][0]
+        self.assertEqual(row['executor'], 'factory-source-integrity')
+        self.assertEqual(row['executor_selector'], 'source-integrity')
+        result = self.project_integrity(summary)
+        self.assertEqual(result['dimensions']['local_verification'], 'passed', result['errors'])
+        self.assertEqual(result['dimensions']['browser_acceptance'], 'pending')
+
+    def test_legacy_integrity_archive_only_maps_native_issuer_in_planned_native_archive(self):
+        for issuer, archive, expected in (
+                ('factory-source-integrity', 'integrity-evidence', 'passed'),
+                ('another signer', 'integrity-evidence', 'blocked'),
+                ('source-integrity', 'integrity-evidence', 'blocked'),
+                ('factory-source-integrity', 'verification-evidence', 'blocked')):
+            with self.subTest(issuer=issuer, archive=archive):
+                summary = self.integrity_result(issuer=issuer, archive_name=archive)
+                row = summary['verification'][0]
+                row.pop('executor_selector', None)
+                row['executor'] = 'source-integrity'  # Previous summaries stored the Spec selector here.
+                result = self.project_integrity(summary)
+                if expected == 'passed':
+                    self.assertEqual(result['dimensions']['local_verification'], expected, result['errors'])
+                else:
+                    self.assertEqual(result['status'], expected, result)
+
+    def test_native_integrity_archive_cannot_be_projected_as_browser_evidence(self):
+        summary = self.integrity_result(evidence_type='browser')
+        result = self.project_integrity(summary)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIn('Native integrity evidence requires the matching Spec check', result['errors'])
+
+    def test_integrity_selector_cannot_override_archive_or_contract_identity(self):
+        summary = self.integrity_result()
+        original = summary['verification'][0]
+        for patch in ({'executor': 'source-integrity'}, {'executor': 'arbitrary'},
+                      {'executor_selector': 'unplanned'}):
+            with self.subTest(patch=patch):
+                changed = {**summary, 'verification': [{**original, **patch}]}
+                self.assertEqual(self.project_integrity(changed)['status'], 'blocked')
+
     def test_partial_stage_progress_and_unfinished_required_checks(self):
         del self.receipts['verify']; self.save()
         result = self.assess()

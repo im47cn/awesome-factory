@@ -115,8 +115,14 @@ def trusted_commands(config: dict) -> dict[tuple, dict]:
 def summarize(contract: dict, results: dict, *, quality_passed: bool, visual_status: str,
               needs_browser: bool) -> dict:
     plan = contract['verification']
-    rows = [{**results.get(item['id'], {}), **item,
-             'status': results.get(item['id'], {}).get('status', 'NOT_RUN')} for item in plan]
+    rows = []
+    for item in plan:
+        result = results.get(item['id'], {})
+        planned = dict(item)
+        # An executor in the Spec selects a verification method; the receipt names who ran it.
+        if 'executor' in planned:
+            planned['executor_selector'] = planned.pop('executor')
+        rows.append({**result, **planned, 'status': result.get('status', 'NOT_RUN')})
     required = [item for item in rows if item['required']]
     missing = [item['id'] for item in required if item['status'] not in {'passed', 'failed'}]
     failed = [item['id'] for item in required if item['status'] == 'failed']

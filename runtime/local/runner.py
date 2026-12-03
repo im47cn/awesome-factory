@@ -1804,6 +1804,81 @@ def omp(
 
 
 
+def spec_validation_feedback(task: Path, request: Path, state: dict, protected: dict) -> dict | None:
+    """Explain a directly preceding content failure without replaying model-authored text."""
+    binding = {'task_id': task_identity(task), 'request_sha256': digest(request)}
+    if (state.get('stage') != 'spec' or state.get('status') != 'failed'
+            or state.get('workflow_version') != WORKFLOW_VERSION
+            or any(state.get(k) != v for k, v in binding.items())):
+        return None
+    prior_id = state.get('attempt_id')
+    if not isinstance(prior_id, str) or not re.fullmatch(r'[0-9]{8}T[0-9]{6}-[a-f0-9]{12}', prior_id):
+        raise ValueError('Spec 诊断归档 attempt_id 无效')
+    prior = task / 'attempts' / prior_id
+    def read(name):
+        path = prior / name
+        safe_artifact_parent(path)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Spec 诊断归档缺失或为符号链接：' + name)
+        protected[path] = path.read_bytes()
+        return protected[path]
+
+    manifest = json.loads(read('manifest.json'))
+    binding['attempt_id'] = prior_id
+    if (manifest.get('schema') != 'factory-local/attempt-manifest/1'
+            or any(manifest.get(k) != v for k, v in binding.items())):
+        raise ValueError('Spec 诊断归档身份不匹配')
+    files = manifest['files']
+    def checked(name):
+        data = read(name)
+        if hashlib.sha256(data).hexdigest() != files.get(name):
+            raise ValueError('Spec 诊断归档摘要已改变：' + name)
+        return data
+
+    if json.loads(checked('state.json')) != state:
+        raise ValueError('Spec 诊断归档与恢复状态不一致')
+    report_name = 'partial/spec-validation.json'
+    if report_name not in files:
+        if (prior / report_name).exists() or (prior / report_name).is_symlink():
+            raise ValueError('Spec 诊断报告缺少归档清单记录')
+        return None  # The model failed before validation.
+    report = json.loads(checked(report_name))
+    if (report.get('schema') != 'factory-local/spec-validation/1' or report.get('status') != 'blocked'
+            or not report.get('spec_sha256') or not report.get('contract_sha256')):
+        return None  # Validation can stop before either output has been fingerprinted.
+    inputs = json.loads(checked('partial/spec-input.json'))
+    if inputs != spec_input(task, request):
+        raise ValueError('原 Spec 输入已变化')
+    if (report.get('task_id') != binding['task_id']
+            or report.get('contract_sha256') != files.get('partial/spec-contract.json')
+            or report.get('spec_sha256') != files.get('partial/spec.md')):
+        raise ValueError('Spec 诊断未绑定原始失败产物')
+    contract = json.loads(checked('partial/spec-contract.json'))
+    checked('partial/spec.md')
+    errors = report['errors']
+    diagnostics = []
+    for collection, field, suffix, code in (
+            ('verification', 'steps', '缺少人工验证步骤', 'manual_steps_string_array'),
+            ('acceptance', 'requirement_ids', '未映射有效需求行为候选', 'unknown_requirement_ids')):
+        items = contract.get(collection) if isinstance(contract, dict) else None
+        if not isinstance(items, list):
+            continue
+        for index, item in enumerate(items):
+            if isinstance(item, dict) and f"{item.get('id')}: {suffix}" in errors:
+                diagnostic = {'field': f'{collection}[{index}].{field}', 'code': code}
+                item_id = item.get('id')
+                if isinstance(item_id, str) and re.fullmatch(ID_PATTERN, item_id):
+                    diagnostic['item_id'] = item_id
+                diagnostics.append(diagnostic)
+    candidates = object_file(task / 'requirement-contract.json')['behavior_candidates']
+    return {'schema': 'factory-local/spec-validation-feedback/1', 'task_id': binding['task_id'],
+            'request_sha256': binding['request_sha256'],
+            'originating_attempt_id': prior_id, 'validation_sha256': files['partial/spec-validation.json'],
+            'diagnostics': diagnostics, 'other_error_count': max(0, len(errors) - len(diagnostics)),
+            'requirement_ids': [row['id'] for row in candidates if re.fullmatch(ID_PATTERN, row['id'])],
+            'role': 'diagnostic-only; not business authority or inherited approval'}
+
+
 def spec_review_feedback(attempt, protected: dict | None = None) -> dict | None:
     """Return diagnostic gaps, never prior approval or new business authority."""
     base = (ROOT / 'artifacts/factory-local').resolve()
@@ -1947,6 +2022,12 @@ def run_model_stage(stage: str, prompt: str, log: Path, model: str, timeout: int
         if revision.get('required_verification'):
             prompt += ('\n关联修订必须保留以下必验 ID、类型和环境，所有结果重新从 NOT_RUN 开始，不继承通过状态：'
                        + json.dumps(revision['required_verification'], ensure_ascii=False) + '\n')
+        if getattr(attempt, 'spec_feedback', None):
+            feedback_path = attempt.directory / 'spec-validation-feedback.json'
+            write_json(feedback_path, {**attempt.spec_feedback, 'attempt_id': attempt.id})
+            retained.update(attempt.spec_feedback_sources)
+            retained[feedback_path] = feedback_path.read_bytes()
+            prompt += f'\n读取上一次 Spec 内容校验的诊断 {feedback_path}，按字段位置修正并重新生成；仍须通过全部校验。\n'
         feedback = spec_review_feedback(attempt, retained)
         if feedback:
             feedback_path = attempt.directory / 'spec-review-feedback.json'
@@ -2790,8 +2871,18 @@ def _main(argv: list[str] | None = None) -> int:
                 output.write(json.dumps({"time": now(), "status": "denied", "reason": str(exc)}, ensure_ascii=False) + "\n")
             print(f"Factory authorization blocked：{exc}", file=sys.stderr)
             return 2
+        spec_feedback, feedback_sources = None, {}
+        if args.resume and restart_stage == 'spec':
+            try:
+                spec_feedback = spec_validation_feedback(task, request, previous, feedback_sources)
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                # Preserve the last failed attempt as the recovery anchor across repeated resumes.
+                print(f'Factory Spec 恢复检查失败：{exc}；核对后显式 --from-stage spec 重算', file=sys.stderr)
+                return 2
         try:
             attempt = Attempt(task, request, authorization)
+            attempt.spec_feedback = spec_feedback
+            attempt.spec_feedback_sources = feedback_sources
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             write_json(task / "run-state.json", {
                 "schema": "factory-local/run-state/1", "status": "failed", "stage": "setup",
@@ -3083,6 +3174,8 @@ def execute_pipeline(args: argparse.Namespace, task: Path, events: Path, request
 命令 argv 只能原样选择维护者可信清单：{json.dumps([item['argv'] for item in trusted_commands(config).values()], ensure_ascii=False)}。
 浏览器计划（已由维护者提供时优先沿用对应 verification ID）：{json.dumps(browser_plan_checks(config), ensure_ascii=False)}。
 源码范围与治理完整性可用 manual/evidence_type=integrity/environment=local/executor=source-integrity 验证；此执行器不证明业务语义。
+每个 manual 验证项的 steps 必须是非空字符串数组，例如 ["核对允许修改的文件", "记录范围检查结果"]。
+每条 acceptance 的 requirement_ids 从 requirement-contract.json 的 behavior_candidates[].id 原样引用；clarification_ids 从 clarification-contract.json 的 rules[].id 原样引用。
 若存在 {task / 'revision.json'}，保留全部父任务必验义务并重新验证。不要修改源码、治理文件、spec-input 或授权。""",
             task / "spec.log",
             args, config, object_file(task / 'spec-input.json'),

@@ -24,6 +24,15 @@ class LocalManualAcceptanceTests(unittest.TestCase):
         self.assertEqual(result['overall_status'], 'completed')
         self.assertEqual(result['integration_status'], 'not_required')
 
+    def test_unexecuted_integrity_selector_does_not_claim_an_executor(self):
+        contract = self.contract()
+        contract['verification'][1]['executor'] = 'source-integrity'
+        result = summarize(contract, {}, quality_passed=True, visual_status='not_required', needs_browser=True)
+        row = result['verification'][1]
+        self.assertEqual((row['status'], row['executor_selector']), ('NOT_RUN', 'source-integrity'))
+        self.assertNotIn('executor', row)
+        self.assertEqual(contract['verification'][1]['executor'], 'source-integrity')
+
     def test_integrity_evidence_cannot_replace_missing_browser_check(self):
         result = summarize(self.contract(), {'V-INTEGRITY': {'status': 'passed'}},
             quality_passed=True, visual_status='not_required', needs_browser=True)

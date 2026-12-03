@@ -55,6 +55,24 @@ def _status(rows):
         r['status'] == 'passed' for r in rows) else 'pending'
 
 
+def _child_artifact_row(directory, row, planned):
+    selector = planned.get('executor')
+    if 'executor_selector' in row and row['executor_selector'] != selector:
+        raise ValueError('Verification executor selector does not match Spec')
+    if row.get('evidence_archive') != str(directory / 'integrity-evidence'):
+        return row
+    if (selector, planned['kind'], planned.get('evidence_type'), planned['environment']) != (
+            'source-integrity', 'manual', 'integrity', 'local'):
+        raise ValueError('Native integrity evidence requires the matching Spec check')
+    # Older verification summaries replaced the issuer with the Spec selector.
+    # Only this native archive has a known issuer; _artifacts still verifies the receipt itself.
+    if 'executor_selector' not in row and row.get('executor') == selector:
+        return {**row, 'executor': 'factory-source-integrity'}
+    if row.get('executor') != 'factory-source-integrity':
+        raise ValueError('Native integrity evidence issuer mismatch')
+    return row
+
+
 def _artifacts(root, rows, expected=None):
     for row in rows:
         if row.get('evidence_archive'):
@@ -218,7 +236,7 @@ def assess_child(repo_root: Path, task_path: Path, expected_task_id=None,
                 seen.add(row['id'])
                 if planned['kind'] == 'manual' and row.get('status') in {'passed', 'failed'} and not row.get('evidence_archive'):
                     raise ValueError('Manual checks require archived acceptance receipts')
-                _artifacts(directory, [row], binding)
+                _artifacts(directory, [_child_artifact_row(directory, row, planned)], binding)
             quality = _object(task / 'quality-gate-receipt.json')
             _bound(quality, {**state, 'stage': 'verify'}, ('task_id', 'request_sha256', 'attempt_id', 'stage'))
             _file(directory, Path(quality['log']), quality['log_sha256'])
