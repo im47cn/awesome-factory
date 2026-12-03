@@ -27,6 +27,10 @@ else
     git rev-parse --verify -q "$b" >/dev/null 2>&1 && { COMPARE="$b"; break; }
   done
   [ -z "$COMPARE" ] && { echo "[cov] 跳过 (@{push}/@{u} 均不可解析, 疑首次推送)"; exit 0; }
+  # 钉成 SHA: 变更清单、diff-cover 与空检分类必须用同一个基点, 否则分类期间并发 fetch
+  # 移动 @{push} 会让分类看到空 diff 而误判为无新增行
+  COMPARE=$(git rev-parse --verify -q "$COMPARE^{commit}") \
+    || { echo "✗ [cov] 无法解析比对基点, 终止"; exit 1; }
   changed=$(git diff --name-only --diff-filter=ACMR "$COMPARE...HEAD" 2>/dev/null || true)
 fi
 echo "$changed" | grep -qE '\.py$'       && HAS_PY=1 || HAS_PY=0
@@ -69,6 +73,58 @@ ver_ge() {
   [ "$((10#$a1))" -ne "$((10#$b1))" ] && { [ "$((10#$a1))" -gt "$((10#$b1))" ]; return; }
   [ "$((10#$a2))" -ne "$((10#$b2))" ] && { [ "$((10#$a2))" -gt "$((10#$b2))" ]; return; }
   [ "$((10#$a3))" -ge "$((10#$b3))" ]
+}
+
+# 取 jacoco 报告中某源文件的插桩行号（每行一个；<sourcefile> 存在但零可执行行时输出空）。
+# 退出码: 0=找到, 4=报告里无该 sourcefile, 2=报告不可读（调用方须按缺口失败, 不得当"无行"）
+# 匹配用 index() 字面比对: 包名/文件名不按正则插值（路径含 [ ] 等元字符时不会误配）。
+jacoco_sourcefile_lines() {
+  local report=$1 pkg=$2 sf=$3
+  [ -r "$report" ] || return 2
+  sed 's/></>\n</g' "$report" 2>/dev/null | awk -v pkg="$pkg" -v sf="$sf" '
+    /^<package name="/ { p = index($0, "name=\"" pkg "\"") > 0; next }
+    p && /^<sourcefile name="/ && index($0, "name=\"" sf "\"") > 0 {
+      found = 1
+      if ($0 ~ /\/>$/) next          # 自闭合: 源文件存在但无可执行行
+      in_sf = 1; next
+    }
+    in_sf && /^<\/sourcefile>/ { in_sf = 0; next }
+    in_sf && /^<line nr="/ {
+      if (match($0, /nr="[0-9]+"/)) print substr($0, RSTART + 4, RLENGTH - 5)
+    }
+    END { if (!found) exit 4 }
+  '
+}
+
+# 收集 pom 里 jacoco-maven-plugin 配置的 <exclude> glob（每行一个）。
+# 仅用于"报告里无该源文件"时判定是否显式排除——无显式证据即按收集缺口拦截。
+jacoco_excludes() {
+  local pom
+  for pom in "$@"; do
+    [ -r "$pom" ] || continue
+    sed 's/></>\n</g' "$pom" 2>/dev/null | awk '
+      /^[[:space:]]*<artifactId>jacoco-maven-plugin<\/artifactId>/ { in_plugin = 1; next }
+      in_plugin && /^[[:space:]]*<\/plugin>/ { in_plugin = 0; next }
+      in_plugin && /^[[:space:]]*<exclude>/ {
+        if (match($0, /<exclude>[^<]*<\/exclude>/)) print substr($0, RSTART + 9, RLENGTH - 19)
+      }
+    '
+  done
+}
+
+# 从 --unified=0 diff 提取新增行号。只解析 @@ 头, 不读内容行——
+# 内容以 "++"/"*" 开头时不会被误当 diff 标记或注释。
+added_line_nums() {
+  awk '
+    /^@@ / {
+      if (match($0, /\+[0-9]+(,[0-9]+)?/)) {
+        h = substr($0, RSTART + 1, RLENGTH - 1)
+        n = split(h, a, ",")
+        start = a[1] + 0; cnt = (n > 1 ? a[2] + 0 : 1)
+        for (i = 0; i < cnt; i++) print start + i
+      }
+    }
+  '
 }
 
 # 汇总各 jacoco.xml 报告级（report 直接子级）LINE/BRANCH 计数 → "missed_line covered_line missed_branch covered_branch"
@@ -263,35 +319,62 @@ if [ "$HAS_JAVA" = 1 ]; then
         dc_out=$(dc $xmls $src_args --compare-branch="$COMPARE" --fail-under="$FAIL_UNDER_JAVA")
         dc_rc=$?
         printf '%s\n' "$dc_out"
-        if printf '%s\n' "$dc_out" | grep -q 'No lines with coverage information' \
+        if [ "$dc_rc" -eq 0 ] \
+           && printf '%s\n' "$dc_out" | grep -q 'No lines with coverage information' \
            && [ "$JAVA_MAIN_CHANGED" = 1 ]; then
           # "No lines" 有两种成因: ①变更行均为声明性行（注释/import/package/纯注解）, 或类被
           # jacoco 排除——无覆盖行可检, 放行；②变更含可采集的可执行行却未比对到——红线空检
-          # 失效, 拦截。判据只认证据: 变更文件所属模块自身的 jacoco.xml 里是否有该类。模块报告
-          # 缺失是收集缺口, 不是排除——一律拦截（把漏收的报告当已排除=红线静默失效）。
-          excluded_n=0; checkable_n=0; nonexec_n=0; report_missing=0
-          for cf in $(printf '%s\n' "$changed" | grep -E '(^|/)src/main/java/.*\.java$'); do
+          # 失效, 拦截。判据只认证据: 把 diff 新增行号与 jacoco 报告里该源文件的插桩行号求交,
+          # 不猜源码语义（注解/抽象成员/续行等启发式一律不用）。任何一步无法完成 → 拦截。
+          unresolved_n=0; checkable_n=0; nonexec_n=0; excluded_n=0
+          java_files=$(printf '%s\n' "$changed" | grep -E '(^|/)src/main/java/.*\.java$' || true)
+          while IFS= read -r cf; do
+            [ -n "$cf" ] || continue
             cf_rel=${cf#"$d"/}
             if [ "${cf_rel#src/main/java/}" != "$cf_rel" ]; then mod=.; else mod=${cf_rel%/src/main/java/*}; fi
-            mod_report="${mod%/}/target/site/jacoco/jacoco.xml"; mod_report=${mod_report#./}
-            if [ ! -f "$mod_report" ]; then
-              echo "✗ [cov] $cf 所属模块($mod)未产出 jacoco 报告——报告收集缺口, 不能按排除放行"
-              report_missing=1
+            abs_mod=$d; [ "$mod" = "." ] || abs_mod="$d/$mod"
+            report="$REPO/$abs_mod/target/site/jacoco/jacoco.xml"
+            if [ ! -r "$report" ]; then
+              echo "✗ [cov] $cf 所属模块($abs_mod)未产出 jacoco 报告——报告收集缺口, 不能按排除放行"
+              unresolved_n=$((unresolved_n + 1)); continue
+            fi
+            # 包名取自源码 package 声明（默认包为空）: 目录与声明不一致时仍能对上报告
+            pkg=$(sed -nE 's/^[[:space:]]*package[[:space:]]+([A-Za-z0-9_.]+)[[:space:]]*;.*/\1/p' "$REPO/$cf" 2>/dev/null | head -1)
+            pkg_slash=${pkg//.//}
+            sf_name=${cf##*/}
+            if ! diff_out=$(git -C "$REPO" diff "$COMPARE...HEAD" --unified=0 -- "$cf" 2>&1); then
+              echo "✗ [cov] $cf 的 diff 无法解析——不能完成分类"
+              unresolved_n=$((unresolved_n + 1)); continue
+            fi
+            added=$(printf '%s\n' "$diff_out" | added_line_nums)
+            sf_rc=0
+            instrumented=$(jacoco_sourcefile_lines "$report" "$pkg_slash" "$sf_name") || sf_rc=$?
+            if [ "$sf_rc" -eq 2 ]; then
+              echo "✗ [cov] jacoco 报告 $report 不可读——不能完成分类"
+              unresolved_n=$((unresolved_n + 1)); continue
+            fi
+            if [ "$sf_rc" -eq 4 ]; then
+              # 报告里没有该源文件: 只有 pom 显式排除才算证据, 否则按收集缺口拦截
+              cls=${cf_rel#*src/main/java/}; cls=${cls%.java}
+              hit_excl=
+              while IFS= read -r g; do
+                [ -n "$g" ] && [ -z "$hit_excl" ] || continue
+                # shellcheck disable=SC2053  # 右侧 glob 有意不引号: 按模式匹配
+                [[ $cls == $g ]] && hit_excl=$g
+              done < <(jacoco_excludes "$REPO/pom.xml" "$REPO/$d/pom.xml" "$REPO/$abs_mod/pom.xml")
+              if [ -n "$hit_excl" ]; then
+                excluded_n=$((excluded_n + 1))
+              else
+                echo "✗ [cov] $cf 不在 jacoco 报告中, 且 pom 无对应 <exclude>——报告收集缺口, 不能按排除放行"
+                unresolved_n=$((unresolved_n + 1))
+              fi
               continue
             fi
-            cls=${cf_rel#*src/main/java/}; cls=${cls%.java}
-            if grep -q "class name=\"$cls\"" "$mod_report" 2>/dev/null; then
-              exec_line=$(git -C "$REPO" diff "$COMPARE...HEAD" --unified=0 -- "$cf" \
-                | grep -E '^[+][^+]' | sed 's/^[+]//' \
-                | grep -vE '^[[:space:]]*($|//|/\*|\*|\*/|import[[:space:]]|package[[:space:]]|@[A-Za-z_][A-Za-z0-9_.]*[[:space:]]*(\(.*\))?[[:space:]]*;?[[:space:]]*$)' | head -1)
-              if [ -n "$exec_line" ]; then checkable_n=$((checkable_n + 1)); else nonexec_n=$((nonexec_n + 1)); fi
-            else
-              excluded_n=$((excluded_n + 1))
-            fi
-          done
-          if [ "$report_missing" = 0 ] && [ "$checkable_n" -eq 0 ] && [ $((excluded_n + nonexec_n)) -gt 0 ]; then
-            echo "[cov] ✓ 空检放行: 变更 java 无可采集可执行行（jacoco 排除包 ${excluded_n} / 声明性行 ${nonexec_n}）"
-            dc_rc=0
+            hit=$(comm -12 <(printf '%s\n' "$added" | sort -u) <(printf '%s\n' "$instrumented" | sort -u) | head -1)
+            if [ -n "$hit" ]; then checkable_n=$((checkable_n + 1)); else nonexec_n=$((nonexec_n + 1)); fi
+          done <<< "$java_files"
+          if [ "$unresolved_n" -eq 0 ] && [ "$checkable_n" -eq 0 ] && [ $((excluded_n + nonexec_n)) -gt 0 ]; then
+            echo "[cov] ✓ 空检放行: 变更 java 无可采集可执行行（jacoco 排除 ${excluded_n} / 声明性行 ${nonexec_n}）"
           else
             echo "✗ [cov] 变更含 src/main/java 源码, 但 diff-cover 未比对到任何变更行——变更行红线空检失效"
             dc_rc=1
