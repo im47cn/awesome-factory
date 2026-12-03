@@ -27,11 +27,12 @@ else
     git rev-parse --verify -q "$b" >/dev/null 2>&1 && { COMPARE="$b"; break; }
   done
   [ -z "$COMPARE" ] && { echo "[cov] 跳过 (@{push}/@{u} 均不可解析, 疑首次推送)"; exit 0; }
-  changed=$(git diff --name-only "$COMPARE...HEAD" 2>/dev/null || true)
+  changed=$(git diff --name-only --diff-filter=ACMR "$COMPARE...HEAD" 2>/dev/null || true)
 fi
 echo "$changed" | grep -qE '\.py$'       && HAS_PY=1 || HAS_PY=0
 echo "$changed" | grep -qE '\.(ts|tsx)$' && HAS_TS=1 || HAS_TS=0
 echo "$changed" | grep -qE '\.java$'     && HAS_JAVA=1 || HAS_JAVA=0
+echo "$changed" | grep -qE 'src/main/java/.*\.java$' && JAVA_MAIN_CHANGED=1 || JAVA_MAIN_CHANGED=0
 [ $((HAS_PY + HAS_TS + HAS_JAVA)) -eq 0 ] && { echo "[cov] 跳过 (变更集无 .py/.ts/.java)"; exit 0; }
 
 # python 解释器探测: python3 → python → py -3 (Windows 常无 python3, Git Bash 下回退 py 启动器)
@@ -259,7 +260,45 @@ if [ "$HAS_JAVA" = 1 ]; then
         fi
         # 增量补充检查（变更行）: 不替代上面的全量红线
         # shellcheck disable=SC2086  # $xmls/$src_args 同上：按空白分词传入
-        dc $xmls $src_args --compare-branch="$COMPARE" --fail-under="$FAIL_UNDER_JAVA"
+        dc_out=$(dc $xmls $src_args --compare-branch="$COMPARE" --fail-under="$FAIL_UNDER_JAVA")
+        dc_rc=$?
+        printf '%s\n' "$dc_out"
+        if printf '%s\n' "$dc_out" | grep -q 'No lines with coverage information' \
+           && [ "$JAVA_MAIN_CHANGED" = 1 ]; then
+          # "No lines" 有两种成因: ①变更行均为声明性行（注释/import/package/纯注解）, 或类被
+          # jacoco 排除——无覆盖行可检, 放行；②变更含可采集的可执行行却未比对到——红线空检
+          # 失效, 拦截。判据只认证据: 变更文件所属模块自身的 jacoco.xml 里是否有该类。模块报告
+          # 缺失是收集缺口, 不是排除——一律拦截（把漏收的报告当已排除=红线静默失效）。
+          excluded_n=0; checkable_n=0; nonexec_n=0; report_missing=0
+          for cf in $(printf '%s\n' "$changed" | grep -E '(^|/)src/main/java/.*\.java$'); do
+            cf_rel=${cf#"$d"/}
+            if [ "${cf_rel#src/main/java/}" != "$cf_rel" ]; then mod=.; else mod=${cf_rel%/src/main/java/*}; fi
+            mod_report="${mod%/}/target/site/jacoco/jacoco.xml"; mod_report=${mod_report#./}
+            if [ ! -f "$mod_report" ]; then
+              echo "✗ [cov] $cf 所属模块($mod)未产出 jacoco 报告——报告收集缺口, 不能按排除放行"
+              report_missing=1
+              continue
+            fi
+            cls=${cf_rel#*src/main/java/}; cls=${cls%.java}
+            if grep -q "class name=\"$cls\"" "$mod_report" 2>/dev/null; then
+              exec_line=$(git -C "$REPO" diff "$COMPARE...HEAD" --unified=0 -- "$cf" \
+                | grep -E '^[+][^+]' | sed 's/^[+]//' \
+                | grep -vE '^[[:space:]]*($|//|/\*|\*|\*/|import[[:space:]]|package[[:space:]]|@[A-Za-z_][A-Za-z0-9_.]*[[:space:]]*(\(.*\))?[[:space:]]*;?[[:space:]]*$)' | head -1)
+              if [ -n "$exec_line" ]; then checkable_n=$((checkable_n + 1)); else nonexec_n=$((nonexec_n + 1)); fi
+            else
+              excluded_n=$((excluded_n + 1))
+            fi
+          done
+          if [ "$report_missing" = 0 ] && [ "$checkable_n" -eq 0 ] && [ $((excluded_n + nonexec_n)) -gt 0 ]; then
+            echo "[cov] ✓ 空检放行: 变更 java 无可采集可执行行（jacoco 排除包 ${excluded_n} / 声明性行 ${nonexec_n}）"
+            dc_rc=0
+          else
+            echo "✗ [cov] 变更含 src/main/java 源码, 但 diff-cover 未比对到任何变更行——变更行红线空检失效"
+            dc_rc=1
+          fi
+        fi
+        [ "$dc_rc" -ne 0 ] && exit "$dc_rc"
+        exit 0
       ) || fail=1
     fi
   done
