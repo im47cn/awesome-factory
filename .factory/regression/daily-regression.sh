@@ -53,6 +53,27 @@ cd "$REPO"
 FACTORY="$REPO/.factory"
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
+# ── 附加指标防御式取值（2026-12-03 接线 revert/decision 到 metrics 行） ──
+# 用法: _metric_json <工具路径（相对 REPO）> <允许键，空格分隔>
+# 工具不存在 / 执行失败 / 输出不是恰好含允许键的 JSON 对象（值须为数字或
+# null）→ 输出空串，调用方据此整体跳过该字段。本函数任何路径都 0 退出：
+# 指标面 fail-open（缺字段可补跑），回归主体绝不因指标取值而失败。
+_metric_json() {
+  local script="$1" keys="$2" out
+  [ -f "$script" ] || return 0
+  out="$(python3 "$script" 2>/dev/null)" || return 0
+  printf '%s' "$out" | METRIC_KEYS="$keys" python3 -c '
+import json, os, sys
+try:
+    obj = json.load(sys.stdin)
+    assert isinstance(obj, dict) and sorted(obj) == sorted(os.environ["METRIC_KEYS"].split())
+    assert all(v is None or isinstance(v, (int, float)) for v in obj.values())
+    print(json.dumps(obj))
+except Exception:
+    pass  # 非预期输出 → 不打印，调用方跳过该字段
+'
+}
+
 # 托管平台（ADR-008）：slug/凭据解析收敛 hosting.py；仅失败路径写平台时
 # 需要，dry-run 不依赖
 HOST="python3 ${FACTORY}/hosting.py"
@@ -123,8 +144,16 @@ if [ -z "$FIRST_FAIL" ]; then
   if [ "$DRY_RUN" = 1 ]; then
     echo "── [$(ts)] dry-run：跳过 metrics 追加与 gh 写操作"
   else
-    printf '{"ts":"%s","result":"pass","layers":{"badcase-strict":"pass","gauntlet":"pass","doc-freshness":"pass","dispatch-liveness":"pass"}}\n' \
-      "$(date +%Y-%m-%dT%H:%M:%S%z)" >> "$FACTORY/metrics/daily-regression.jsonl"
+    # 附加指标（revert=回滚率分子分母 / decision=裁决时延）：防御式取值，
+    # 工具缺失/失败/输出非预期 JSON → 字段整体跳过；已有 layers 键一律
+    # 不动，历史行保持可比较
+    EXTRA=""
+    REVERT_METRIC="$(_metric_json tools/revert_rate.py 'reverted merged')"
+    if [ -n "$REVERT_METRIC" ]; then EXTRA+=",\"revert\":$REVERT_METRIC"; fi
+    DECISION_METRIC="$(_metric_json tools/decision_latency.py 'median_hours samples')"
+    if [ -n "$DECISION_METRIC" ]; then EXTRA+=",\"decision\":$DECISION_METRIC"; fi
+    printf '{"ts":"%s","result":"pass","layers":{"badcase-strict":"pass","gauntlet":"pass","doc-freshness":"pass","dispatch-liveness":"pass"}%s}\n' \
+      "$(date +%Y-%m-%dT%H:%M:%S%z)" "$EXTRA" >> "$FACTORY/metrics/daily-regression.jsonl"
   fi
   exit 0
 fi

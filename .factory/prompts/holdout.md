@@ -33,3 +33,5 @@
  "evidence": "测试输出「…」对照 issue 诉求「…」（无清单回落时使用）",
  "residual_risk": "仍未覆盖的方面，没有则 null"}
 ```
+
+`residual_risk` 与 FAIL 的 `evidence` 会由链脚本机械写入 `docs/factory-impossible.md`，因此 evidence 写成「一句话死因 + 一句可复现依据」，不要写长段落。
