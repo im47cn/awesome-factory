@@ -449,7 +449,8 @@ def head_comment_lines(repo):
 
 
 def baseline_json(files):
-    data = {"version": 1, "total": sum(files.values()), "files": files}
+    # no "total": one global value conflicts on every concurrent merge; callers sum on demand
+    data = {"version": 1, "files": files}
     return (json.dumps(data, ensure_ascii=False, indent=0, sort_keys=True) + "\n").encode("utf-8")
 
 
