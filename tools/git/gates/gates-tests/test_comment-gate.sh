@@ -316,7 +316,7 @@ out=$(gate 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "S4b sync 前 check 红" || bad "S4b: rc=$rc out=$out"
 sync_run
 [ "$rc" -eq 0 ] && echo "$out" | grep -q "grew" \
-  && [ "$(python3 -c "import json; print(json.load(open('$BASEF'))['total'])")" = "1" ] \
+  && [ "$(python3 -c "import json; print(sum(json.load(open('$BASEF'))['files'].values()))")" = "1" ] \
   && ok "S1 增长漂移不 bless(棘轮保旧值)" || bad "S1: rc=$rc out=$out"
 out=$(gate 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "S1b sync 后 check 仍红" || bad "S1b: rc=$rc out=$out"
@@ -331,7 +331,7 @@ printf 'public class A {\n    // keep me\n    int x = 1;\n}\n' > "$T/A.java"
 git -C "$T" commit -aqm "merge-shrink"
 sync_run
 [ "$rc" -eq 0 ] && echo "$out" | grep -q "baseline drift after merge" \
-  && [ "$(python3 -c "import json; print(json.load(open('$BASEF'))['total'])")" = "1" ] \
+  && [ "$(python3 -c "import json; print(sum(json.load(open('$BASEF'))['files'].values()))")" = "1" ] \
   && ok "S1c 收缩漂移重写降基线" || bad "S1c: rc=$rc out=$out"
 gate
 [ "$rc" -eq 0 ] && ok "S4 收缩重写后 check 绿" || bad "S4: rc=$rc out=$out"
@@ -349,7 +349,7 @@ BASEF="$T/.lefthook/comment-baseline.json"
 printf 'public class A {\n    // keep me\n    // dirty\n    int x = 1;\n}\n' > "$T/A.java"
 sync_run
 [ "$rc" -eq 0 ] && [ -z "$out" ] \
-  && [ "$(python3 -c "import json; print(json.load(open('$BASEF'))['total'])")" = "1" ] \
+  && [ "$(python3 -c "import json; print(sum(json.load(open('$BASEF'))['files'].values()))")" = "1" ] \
   && ok "S5 sync 读 HEAD, 未提交改动不重写" || bad "S5: rc=$rc out=$out"
 out=$(gate 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "S5b 工作树增长 check 仍红" || bad "S5b: rc=$rc out=$out"
