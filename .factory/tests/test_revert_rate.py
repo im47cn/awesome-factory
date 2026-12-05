@@ -85,6 +85,14 @@ def test_revert_only_default_style_counted(repo):
     assert counts == {"reverted": 1, "merged": 1}
 
 
+def test_squash_and_merge_commits_counted(repo):
+    # squash 合并（GitHub 默认 "#N" 标题）与 merge commit 同计；直推不算
+    _commit(repo, "feat: squash 合并的改动 (#7)")
+    _commit(repo, "chore: 直推无 PR 号")
+    assert revert_rate.count(str(repo), days=30) == {"reverted": 0, "merged": 2}
+    assert revert_rate.count(str(repo), days=90) == {"reverted": 0, "merged": 3}
+
+
 def test_zero_merges_returns_all_zero(repo):
     # 无 merge 的历史 → 全零不除零；即便窗口里有 revert 候选也按口径归零
     _git(repo, "checkout", "-qb", "solo", "main~2")  # 落在两个合并之前
@@ -94,18 +102,20 @@ def test_zero_merges_returns_all_zero(repo):
 
 
 def test_days_and_branch_passthrough(monkeypatch):
-    # --days/--branch 原样透传给 git 调用（monkeypatch _git_lines，零真 git）
+    # --days/--branch 原样透传（monkeypatch _resolve/_git_lines，零真 git）；
+    # 两次计数共用 _resolve 出的同一 OID（Sourcery #11）
+    monkeypatch.setattr(revert_rate, "_resolve", lambda repo, branch: "deadbeef")
     seen: list[tuple] = []
     monkeypatch.setattr(
         revert_rate, "_git_lines",
-        lambda repo, days, branch, extra:
-            seen.append((days, branch, tuple(extra))) or ["stub-subject"])
-    # 桩返回非 merge 非 revert 占位标题 → merged=1 且不短路，revert 扫描也会发生
+        lambda repo, ref, days, extra:
+            seen.append((ref, days, tuple(extra))) or ["stub: 改动 (#3)"])
+    # 桩标题是 squash 形态 → merged=1 且不短路，revert 扫描也会发生
     assert revert_rate.count(repo=".", days=14, branch="develop") == {
         "reverted": 0, "merged": 1}
     assert seen == [
-        (14, "develop", ("--first-parent", "--merges")),  # merged 一次
-        (14, "develop", ()),  # reverted 全历史扫一次
+        ("deadbeef", 14, ("--first-parent",)),  # merged 一次
+        ("deadbeef", 14, ()),  # reverted 全历史扫一次
     ]
 
 

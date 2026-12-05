@@ -281,8 +281,9 @@ ${out}
 # append_impossible <holdout FAIL|triage reject|chain-abort> [chain-abort 的退出码]
 # - 恒 return 0：账本写入失败只告警，绝不改变链的退出结果
 # - 同一链进程只写一次（IMPOSSIBLE_LOGGED）：holdout FAIL 先写，EXIT trap 的
-#   chain-abort 见标志即跳过，同一死因不记两行；跨进程按「日期+issue+来源」grep
-#   去重（同日重跑只记一行，跨日重投各记一行，供「同死因≥3 次」复盘计数）
+#   chain-abort 见标志即跳过，同一死因不记两行；跨进程按「日期+issue+来源+轮次」
+#   grep 去重（同日同轮重跑只记一行，跨轮/跨日各记一行——与 chain-history 每轮
+#   一行 `holdout round=` 的分母粒度对齐，供「同死因≥3 次」复盘计数）
 # - 死因：holdout FAIL 取 holdout.json 的 evidence 前 200 字符（residual_risk 附后）；
 #   triage reject 取 triage.json 的 reasons 合并前 200 字符；
 #   chain-abort 取退出码与轮次（详细原因见 chain-history）
@@ -296,7 +297,11 @@ append_impossible() {
   day="$(date -u +%Y-%m-%d)"
   title="$(json_field "${DIR}/issue.json" title "?" 2>/dev/null)" || title="?"
   title="$(printf '%s' "${title}" | tr '\n\r|' '  /')" || title="?"
-  if grep -qF "| ${day} | ${src} | #${ISSUE} " "${ledger}" 2>/dev/null; then
+  # 去重键含轮次（Sourcery #3）：分子=账本行，分母=chain-history 的
+  # `holdout round=` 行——同日同 issue 的多轮 FAIL 各记一行，粒度才对齐
+  if awk -v k="| ${day} | ${src} | #${ISSUE} " -v r=" round=${ROUND:-0}" \
+      'index($0, k) && index($0, r) { found = 1 } END { exit !found }' \
+      "${ledger}" 2>/dev/null; then
     IMPOSSIBLE_LOGGED=1; return 0
   fi
   if [ "${src}" = "holdout FAIL" ]; then
@@ -329,16 +334,20 @@ PYL
   else
     cause="chain-abort exit=${rc:-?} round=${ROUND:-0}"
   fi
+  case "${src}" in
+    chain-abort) : ;;  # 死因里已带 round=
+    *) cause="${cause} round=${ROUND:-0}" ;;
+  esac
   if [ ! -f "${ledger}" ]; then
     printf '%s\n' '# factory 失败账本' '' '| 日期 | 来源 | issue | 死因 | 后续动作 | 链接 |' '|---|---|---|---|---|---|' 2>/dev/null > "${ledger}" || true
   fi
   if printf '| %s | %s | #%s %s | %s | 待裁决（重投 / 放弃 / 改需求） | [工件](../.factory/artifacts/issue-%s/) |\n' \
       "${day}" "${src}" "${ISSUE}" "${title}" "${cause}" "${ISSUE}" 2>/dev/null >> "${ledger}"; then
     echo "  [ledger] 失败账本 +1（${src}）→ docs/factory-impossible.md"
+    IMPOSSIBLE_LOGGED=1   # 仅写成功才置位（Sourcery #13）：写失败留给 trap 重试
   else
-    echo "  [warn] 失败账本写入失败（可观测性降级，链继续）" >&2
+    echo "  [warn] 失败账本写入失败（可观测性降级，链继续；trap 会再试一次）" >&2
   fi
-  IMPOSSIBLE_LOGGED=1
   return 0
 }
 
@@ -500,6 +509,11 @@ if [ "${DRY}" = 0 ]; then
 fi
 run_node prime
 run_node plan
+if [ "${DRY}" = 0 ]; then
+  # 档位必填（Sourcery #10）：prompt 要求声明 multiplier，没人验就等于可选
+  python3 "${REPO}/.factory/factory_lib.py" plan-check "${DIR}/plan.json" \
+    || { echo "plan.json 缺合法 multiplier 档位，链终止" >&2; exit 1; }
+fi
 
 # --- 4-5. implement ↔ review（ralph 修复轮）---
 # review 把可行动发现落盘 ralph-todo.md；脚本以文件非空为确定性回流信号：

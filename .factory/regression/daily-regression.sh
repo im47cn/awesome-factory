@@ -54,15 +54,17 @@ FACTORY="$REPO/.factory"
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
 # ── 附加指标防御式取值（2026-12-03 接线 revert/decision 到 metrics 行） ──
-# 用法: _metric_json <工具路径（相对 REPO）> <允许键，空格分隔>
-# 工具不存在 / 执行失败 / 输出不是恰好含允许键的 JSON 对象（值须为数字或
-# null）→ 输出空串，调用方据此整体跳过该字段。本函数任何路径都 0 退出：
-# 指标面 fail-open（缺字段可补跑），回归主体绝不因指标取值而失败。
+# 用法: _metric_json <允许键，空格分隔> <命令...>
+# 指标面 fail-open（缺字段可补跑），回归主体绝不因指标取值而失败——但故障
+# 不静默：stderr + metrics.log 留痕，指标行显式写 {"error":"<原因>"}（Sourcery
+# #14），键恒在，人工据此区分「0」与「没测到」。
 _metric_json() {
-  local script="$1" keys="$2" out
-  [ -f "$script" ] || return 0
-  out="$(python3 "$script" 2>/dev/null)" || return 0
-  printf '%s' "$out" | METRIC_KEYS="$keys" python3 -c '
+  local keys="$1"; shift
+  local out why=""
+  if [ ! -f "$1" ]; then why="tool-missing"
+  elif ! out="$(python3 "$@" 2>/dev/null)"; then why="tool-failed"
+  else
+    out="$(printf '%s' "$out" | METRIC_KEYS="$keys" python3 -c '
 import json, os, sys
 try:
     obj = json.load(sys.stdin)
@@ -70,9 +72,27 @@ try:
     assert all(v is None or isinstance(v, (int, float)) for v in obj.values())
     print(json.dumps(obj))
 except Exception:
-    pass  # 非预期输出 → 不打印，调用方跳过该字段
-'
+    pass  # 非预期输出
+')"
+    [ -n "$out" ] || why="bad-output"
+  fi
+  if [ -n "$why" ]; then
+    echo "── [$(ts)] 指标不可用：$1（${why}；metrics 行记 error）" | tee -a "$LOG_DIR/metrics.log" >&2
+    printf '{"error":"%s"}' "$why"
+    return 0
+  fi
+  printf '%s' "$out"
 }
+
+# 基线分支（同 fix-issue.sh 的两级解析 + fail-closed 拒猜，issue #133）：
+# revert 指标必须量主干，不能猜 main（Codeup 等仓基线各异）
+BASE_BRANCH="${FACTORY_BASE_BRANCH:-}"
+if [ -z "$BASE_BRANCH" ]; then
+  BASE_BRANCH="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true)"
+fi
+if [ -z "$BASE_BRANCH" ]; then
+  echo "── [$(ts)] 基线分支不可判定（FACTORY_BASE_BRANCH 未设且 origin/HEAD 不可读）；revert 指标记 error" >&2
+fi
 
 # 托管平台（ADR-008）：slug/凭据解析收敛 hosting.py；仅失败路径写平台时
 # 需要，dry-run 不依赖
@@ -145,13 +165,19 @@ if [ -z "$FIRST_FAIL" ]; then
     echo "── [$(ts)] dry-run：跳过 metrics 追加与 gh 写操作"
   else
     # 附加指标（revert=回滚率分子分母 / decision=裁决时延）：防御式取值，
-    # 工具缺失/失败/输出非预期 JSON → 字段整体跳过；已有 layers 键一律
-    # 不动，历史行保持可比较
+    # 工具缺失/失败/输出非预期 JSON → 字段记 {"error":…}；已有 layers 键一律
+    # 不动，历史行保持可比较。revert 的 14 天窗口对齐 README 重签阈值（#9），
+    # 分支取解析出的基线（#2）。
     EXTRA=""
-    REVERT_METRIC="$(_metric_json tools/revert_rate.py 'reverted merged')"
-    if [ -n "$REVERT_METRIC" ]; then EXTRA+=",\"revert\":$REVERT_METRIC"; fi
-    DECISION_METRIC="$(_metric_json tools/decision_latency.py 'median_hours samples')"
-    if [ -n "$DECISION_METRIC" ]; then EXTRA+=",\"decision\":$DECISION_METRIC"; fi
+    if [ -n "$BASE_BRANCH" ]; then
+      REVERT_METRIC="$(_metric_json 'reverted merged' tools/revert_rate.py --days 14 --branch "$BASE_BRANCH")"
+    else
+      echo "── [$(ts)] 指标不可用：tools/revert_rate.py（no-base-branch；metrics 行记 error）" | tee -a "$LOG_DIR/metrics.log" >&2
+      REVERT_METRIC='{"error":"no-base-branch"}'
+    fi
+    EXTRA+=",\"revert\":$REVERT_METRIC"
+    DECISION_METRIC="$(_metric_json 'median_hours samples' tools/decision_latency.py)"
+    EXTRA+=",\"decision\":$DECISION_METRIC"
     printf '{"ts":"%s","result":"pass","layers":{"badcase-strict":"pass","gauntlet":"pass","doc-freshness":"pass","dispatch-liveness":"pass"}%s}\n' \
       "$(date +%Y-%m-%dT%H:%M:%S%z)" "$EXTRA" >> "$FACTORY/metrics/daily-regression.jsonl"
   fi

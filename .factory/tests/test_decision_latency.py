@@ -135,12 +135,52 @@ def test_collect_end_to_end_with_fake_gh(monkeypatch):
     timelines = {1: [_xref(50)], 2: [_xref(51)]}
     prs = {50: {"state": "closed", "merged_at": "2026-11-20T10:00:00Z", "closed_at": None},
            51: {"state": "open", "merged_at": None, "closed_at": None}}
+    linked: list[int] = []
 
     monkeypatch.setattr(dl, "_gh_api", lambda path, paginate=False: events if paginate else None)
-    monkeypatch.setattr(dl, "fetch_links", lambda slug, issue: dl.linked_pr_numbers(timelines.get(issue, [])))
+    monkeypatch.setattr(dl, "fetch_links",
+                        lambda slug, issue: linked.append(issue) or dl.linked_pr_numbers(timelines.get(issue, [])))
     monkeypatch.setattr(dl, "fetch_pr", lambda slug, number: prs[number])
 
     assert dl.collect("o/r", NOW, days=30) == {"median_hours": 2.0, "samples": 1}
+    # 出窗 issue（3，9 月 accepted）不进 timeline 取数（Sourcery #16：只算汇总会放过 N+1 回归）
+    assert linked == [1, 2]
+
+
+def test_collect_fails_closed_when_events_capped(monkeypatch):
+    # events 触顶 → 窗口内 accepted 取不全，不输出少算的中位数（Sourcery #5）
+    events = [_labeled(1, "2026-11-20T08:00:00Z")] * dl.EVENTS_CAP
+    monkeypatch.setattr(dl, "_gh_api", lambda path, paginate=False: events)
+    with pytest.raises(dl.DecisionLatencyError):
+        dl.collect("o/r", NOW, days=30)
+
+
+def test_pair_records_skips_pr_decided_before_acceptance():
+    # accepted 前就决定的 PR 不算这次决策；accepted 后的后继 PR 仍被采用（Sourcery #6）
+    accepted = {10: "2026-11-20T08:00:00Z"}
+    links = {10: [100, 101]}
+    prs = {
+        100: {"state": "closed", "merged_at": "2026-11-19T20:00:00Z", "closed_at": None},
+        101: {"state": "closed", "merged_at": "2026-11-21T08:00:00Z", "closed_at": None},
+    }
+    recs = dl.pair_records(accepted, links, prs)
+    assert recs[0]["decided_at"] == "2026-11-21T08:00:00Z"
+    assert dl.decision_hours(recs[0]["accepted_at"], recs[0]["decided_at"]) == 24.0
+
+
+def test_gh_missing_is_fail_closed(monkeypatch):
+    def boom(*a, **k):
+        raise FileNotFoundError("gh")
+    monkeypatch.setattr(dl.subprocess, "run", boom)
+    with pytest.raises(dl.DecisionLatencyError):
+        dl._gh_api("repos/o/r/issues/events")
+
+
+def test_resolve_slug_rejects_malformed():
+    assert dl.resolve_slug("o/r") == "o/r"
+    for bad in ("../etc", "o/r/issues?x=1", "o", "a/b/c", "o/r/../../x"):
+        with pytest.raises(dl.DecisionLatencyError):
+            dl.resolve_slug(bad)
 
 
 def test_gh_failure_raises_not_fake_data(monkeypatch):

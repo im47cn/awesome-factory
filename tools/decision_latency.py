@@ -6,24 +6,31 @@
 
 口径：
   - 窗口：accepted 时间落在近 --days 天内（默认 30）的 issue 才计入；
-    同一 issue 取首次打上 accepted 的时间。
-  - 配对：issue timeline 中 cross-referenced 的 PR；多个 PR 取最早一个已决定的。
+    同一 issue 取首次打上 accepted 的时间。窗口上限 30 天——repo 级
+    issues/events 只回溯 30 天，超出即 fail-closed（不静默少算）。
+  - 配对：issue timeline 中 cross-referenced 的 PR，取 accepted 之后最早
+    决定的一个（accepted 前就决定的 PR 不算这次决策）。
   - 有效样本：accepted 与决定时间都存在，且决定不早于 accepted（负差值剔除）。
   - 中位数：偶数个取中间两数平均；0 个有效样本返回 null。samples 只计有效配对。
   - shortcut: 只统计能在 timeline 里找到关联 PR 的 issue，手工关闭/无 PR 的不计，需要更全时改用 GraphQL
+  - shortcut: 仅 GitHub（gh + GitHub REST）。Codeup 仓无数据路径 → exit 2，
+    metrics 行记 decision 的 error 标记（daily-regression.sh），需要时另接 Codeup API
 
-退出码：0 = 输出一行 JSON；2 = 取数失败（gh 非零退出 / 输出非 JSON），fail-closed：不输出假数据。
+退出码：0 = 输出一行 JSON；2 = 取数失败（gh 非零退出 / gh 缺失 / 输出非 JSON /
+窗口超限），fail-closed：不输出假数据。
 用法: decision_latency.py [--days 30] [--repo owner/name]
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
 ACCEPTED_LABEL = "factory:accepted"
+EVENTS_CAP = 300  # repos/{slug}/issues/events 的返回上限（GitHub REST 文档）
 
 
 class DecisionLatencyError(RuntimeError):
@@ -92,12 +99,17 @@ def pr_decided_at(pr: dict) -> str | None:
 
 
 def pair_records(accepted: dict[int, str], links: dict[int, list[int]], prs: dict[int, dict]) -> list[dict]:
-    """组装配对记录：每个 accepted issue 取其关联 PR 中最早已决定的那个。"""
+    """组装配对记录：每个 accepted issue 取 accepted 之后最早决定的关联 PR。
+
+    accepted 之前就已决定的 PR 不是「这次 accepted 的决策」（Sourcery #6：
+    先 min 再剔负差值会把有效后继 PR 一起丢掉）。
+    """
     records = []
     for issue, accepted_at in sorted(accepted.items()):
         decided = [d for d in (pr_decided_at(prs[n]) for n in links.get(issue, []) if n in prs) if d]
+        after = [d for d in decided if parse_ts(d) >= parse_ts(accepted_at)]
         records.append({"issue": issue, "accepted_at": accepted_at,
-                        "decided_at": min(decided, key=parse_ts) if decided else None})
+                        "decided_at": min(after, key=parse_ts) if after else None})
     return records
 
 
@@ -138,7 +150,10 @@ def _json_values(text: str) -> list:
 
 def _gh_api(path: str, paginate: bool = False):
     args = ["gh", "api", path] + (["--paginate"] if paginate else [])
-    r = subprocess.run(args, capture_output=True, text=True)
+    try:
+        r = subprocess.run(args, capture_output=True, text=True)
+    except OSError as exc:  # gh 缺失（Sourcery #15）：走 fail-closed 而非裸 traceback
+        raise DecisionLatencyError(f"无法执行 gh：{exc}") from exc
     if r.returncode != 0:
         raise DecisionLatencyError(f"gh api {path} 失败: {r.stderr.strip()[:200]}")
     try:
@@ -147,19 +162,35 @@ def _gh_api(path: str, paginate: bool = False):
         raise DecisionLatencyError(f"gh api {path} 输出非 JSON: {exc}") from exc
 
 
+# 两段各以字母数字开头：挡住 ".." 开头的路径穿越段（owner/repo 不会以点开头）
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*$")
+
+
 def resolve_slug(repo: str | None) -> str:
-    if repo:
-        return repo
-    r = subprocess.run(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
-                       capture_output=True, text=True)
-    slug = r.stdout.strip()
-    if r.returncode != 0 or not slug:
-        raise DecisionLatencyError("无法确定 GitHub 仓库 slug，请传 --repo owner/name")
-    return slug
+    if not repo:
+        try:
+            r = subprocess.run(
+                ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+                capture_output=True, text=True)
+        except OSError as exc:
+            raise DecisionLatencyError(f"无法执行 gh：{exc}") from exc
+        repo = r.stdout.strip()
+        if r.returncode != 0 or not repo:
+            raise DecisionLatencyError("无法确定 GitHub 仓库 slug，请传 --repo owner/name")
+    # slug 进 gh api 的 URL path：形状校验挡住 `../`、`?` 之类的注入面（Sourcery #17）
+    if not _SLUG_RE.match(repo):
+        raise DecisionLatencyError(f"仓库 slug 形状非法：{repo!r}（应形如 owner/name）")
+    return repo
 
 
 def fetch_accepted(slug: str) -> dict[int, str]:
-    return first_accepted_at(_gh_api(f"repos/{slug}/issues/events", paginate=True))
+    events = _gh_api(f"repos/{slug}/issues/events", paginate=True)
+    # repo 级 issues/events 只给近 30 天、最多 300 条；触顶说明窗口内事件被截断，
+    # 继续算就是静默少算（Sourcery #5）——fail-closed 交上层记 error 标记
+    if len(events) >= EVENTS_CAP:
+        raise DecisionLatencyError(
+            f"issues/events 触达端点上限（{len(events)} 条），窗口内 accepted 无法取全")
+    return first_accepted_at(events)
 
 
 def fetch_links(slug: str, issue: int) -> list[int]:
@@ -172,7 +203,11 @@ def fetch_pr(slug: str, number: int) -> dict:
 
 
 def collect(slug: str, now: datetime, days: int) -> dict:
-    """取数 → 配对 → 汇总。先按窗口过滤 issue，再取 timeline，减少 N+1 调用。"""
+    """取数 → 配对 → 汇总。先按窗口过滤 issue，再取 timeline，减少 N+1 调用。
+
+    shortcut: 每 issue 一次 timeline、每 PR 一次 pulls，串行（Sourcery #7
+    已知限制）；accepted issue 上量到百级时改 GraphQL 批量取。
+    """
     cutoff = now - timedelta(days=days)
     accepted = {n: at for n, at in fetch_accepted(slug).items() if parse_ts(at) >= cutoff}
     links = {n: fetch_links(slug, n) for n in accepted}
@@ -191,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.days <= 0:
         ap.error("--days 须为正整数")
+    if args.days > 30:
+        ap.error("--days 上限 30（issues/events 只回溯 30 天）")
     try:
         slug = resolve_slug(args.repo)
         result = collect(slug, datetime.now(timezone.utc), args.days)

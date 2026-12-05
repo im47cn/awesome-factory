@@ -38,6 +38,6 @@ implement 节点可以不做任何设计决策地照做。
  "final_gate": "<final_gate 命令，见任务参数「仓库参数」段>"}
 ```
 
-`multiplier` 为可选字段，取值同「任务」中声明的目标档位。
+`multiplier` 为必填字段（链脚本用 `factory_lib.py plan-check` 校验，缺失或取值不合法即链终止），取值同「任务」中声明的目标档位。
 
 stdout 最后一行输出：`ARTIFACT: $ISSUE_DIR/plan.json`

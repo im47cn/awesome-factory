@@ -22,6 +22,7 @@ from factory_lib import (
     node_metric_line,
     node_timeout,
     parse_agent_json,
+    plan_check,
     reject_receipt,
 )
 
@@ -468,6 +469,31 @@ class TestJfield:
         p = self._write(tmp_path, {"n": 3})
         assert jfield(p, "n") == 0
         assert capsys.readouterr().out == "3\n"
+
+
+class TestPlanCheck:
+    """plan.json 的 multiplier 档位必填校验（Sourcery #10）：prompt 要求必填，
+    链脚本 run_node plan 后 fail-closed 调用，缺键/非法值即链终止。"""
+
+    def _write(self, tmp_path, d):
+        import json
+        p = tmp_path / "plan.json"
+        p.write_text(json.dumps(d), encoding="utf-8")
+        return str(p)
+
+    def test_valid_multiplier_passes(self, tmp_path):
+        for m in ("2x", "5x", "10x", "100x"):
+            assert plan_check(self._write(tmp_path, {"multiplier": m})) == 0
+
+    def test_missing_or_invalid_fails_closed(self, tmp_path, capsys):
+        for d in ({}, {"multiplier": None}, {"multiplier": "3x"}, {"multiplier": 10}):
+            assert plan_check(self._write(tmp_path, d)) == 1
+            assert "multiplier" in capsys.readouterr().err
+
+    def test_cli_subcommand_wired(self, tmp_path):
+        assert main(["factory_lib.py", "plan-check",
+                     self._write(tmp_path, {"multiplier": "2x"})]) == 0
+        assert main(["factory_lib.py", "plan-check", self._write(tmp_path, {})]) == 1
 
 
 class TestDistManifest:

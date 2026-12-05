@@ -226,6 +226,23 @@ def jfield(path: str, key: str, default: str | None = None) -> int:
     print(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
     return 0
 
+PLAN_MULTIPLIERS = ("2x", "5x", "10x", "100x")
+
+
+def plan_check(path: str) -> int:
+    """plan.json 的 multiplier 档位校验（Sourcery #10：prompt 要求必填，就得有人验）。
+
+    缺键/取值不在 2x|5x|10x|100x → stderr 指明原因 + rc=1（链 fail-closed 终止）。
+    """
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    v = d.get("multiplier") if isinstance(d, dict) else None
+    if v not in PLAN_MULTIPLIERS:
+        print(f"plan-check: {path} 的 multiplier={v!r}，须为 "
+              f"{'|'.join(PLAN_MULTIPLIERS)} 之一", file=sys.stderr)
+        return 1
+    return 0
+
+
 def classify_task(files: list[str]) -> str:
     """变更文件 → 任务类型（成本归因用；doc/code 分开统计预算分布）。
 
@@ -1558,6 +1575,9 @@ def main(argv: list[str]) -> int:
         for v in _local_str_list(argv[2]):
             print(v)
         return 0
+    if cmd == "plan-check":
+        # plan-check <plan.json> —— 档位必填校验（fix-issue.sh 于 run_node plan 后调用）
+        return plan_check(argv[2])
     if cmd == "jfield":
         # jfield <file> <key> [default] —— shell json_field wrapper 消费
         # （2026-08-28 收口：双引号 -c 内插形态退役，check_inline_python R4 禁形）
