@@ -14,6 +14,11 @@
 #       HEAD 语义: 未提交改动不进 sync(S5) / 畸形基线 ABORT(S6) / baseline 符号链接拒写穿(SC6)
 #       install 注入 post-merge comment-sync + 幂等 + 对账(P1/P1b/P1c) /
 #       旧装 yml 缺 post-merge job 时 --check fail-closed(P2)
+#       verify 全树棘轮: 干净绿(V1)/无注释新文件放行(V2)/增长拦(V3)/符号链接 fail-closed(V4) /
+#       check 暂存改名继承旧基线(V5)/改名后增长仍拦(V6)/
+#       改名 commit 后 verify 拦并指引重生成(V7)/同提交改 key 后 verify 绿(V8)/
+#       畸形基线 ABORT exit 2(V9)/工作树缺失 tracked 文件跳过(V10)/
+#       非 ASCII 改名继承(V11)/悬空符号链接 fail-closed(V12)/失效符号链接基线 ABORT(V13)
 # 兼容 macOS bash 3.2: 不用 mapfile/${var,,}; set -u 空数组用 ${DIRS[@]+...} 守卫
 set -u
 
@@ -429,6 +434,146 @@ EOF
 cout=$(bash "$GATES/gates-install.sh" --repo "$T" --check 2>&1); crc=$?
 [ $crc -ne 0 ] && echo "$cout" | grep -q "post-merge" \
   && ok "P2 缺 post-merge job: --check fail-closed 并指名" || bad "P2 fail-closed: rc=$crc out=$cout"
+
+# ── V: verify 全树棘轮 + check 暂存改名继承（2026-12-05 自 gtsp-wop-service fork 上游化） ──
+
+verify_run() { # verify_run — 跑 verify 子命令, 结果在 $out/$rc; baseline 路径 $BASEF
+  out=$(cd "$T" && python3 "$GATES/comment-gate.py" verify --repo "$T" --baseline "$BASEF" 2>&1); rc=$?
+}
+
+echo "── V: verify 全树棘轮 + check 暂存改名继承 ──"
+
+# V1 干净树全树绿
+mkrepo
+mkdir -p "$T/src"
+printf 'class A {\n  // note one\n}\n' > "$T/src/A.java"
+BASE
+BASEF="$T/.lefthook/comment-baseline.json"
+verify_run
+[ "$rc" -eq 0 ] && echo "$out" | grep -q "verify: ok" && ok "V1 verify 干净树放行" || bad "V1 verify 应放行 (rc=$rc out=$out)"
+
+# V2 基线外无注释新文件放行（无注释不拦）
+printf 'class D {\n}\n' > "$T/src/D.java"
+git -C "$T" add src/D.java
+verify_run
+[ "$rc" -eq 0 ] && ok "V2 verify 无注释新文件放行" || bad "V2 应放行 (rc=$rc out=$out)"
+
+# V3 全树越过基线拦截（工作树增长, 未提交也可验）
+printf '// extra\n' >> "$T/src/A.java"
+verify_run
+[ "$rc" -eq 1 ] && echo "$out" | grep -q "A.java" && ok "V3 verify 全树增长拦截" || bad "V3 应拦 (rc=$rc out=$out)"
+git -C "$T" checkout -q -- src/A.java
+
+# V4 符号链接 fail-closed 不炸栈
+ln -s /etc/hosts "$T/src/E.java"
+git -C "$T" add src/E.java
+verify_run
+[ "$rc" -eq 1 ] && echo "$out" | grep -q "symlink" && ! echo "$out" | grep -q "Traceback" \
+  && ok "V4 verify 符号链接 fail-closed" || bad "V4 symlink 应拦且不炸栈 (rc=$rc out=$out)"
+
+# V5 纯改名继承旧路径基线（staged rename, 需 HEAD 已含旧路径）
+mkrepo
+mkdir -p "$T/src"
+printf 'class R {\n  // keep\n}\n' > "$T/src/R.java"
+BASE
+git -C "$T" -c commit.gpgsign=false commit -qm base
+git -C "$T" mv src/R.java src/R2.java
+out=$(gate 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ! echo "$out" | grep -q "not in baseline" && ok "V5 check 纯改名继承旧基线" || bad "V5 改名应继承 (rc=$rc out=$out)"
+
+# V6 改名后增长仍按棘轮拦（继承的是基线, 不是赦免）
+printf '// grown after rename\n' >> "$T/src/R2.java"
+out=$(gate 2>&1); rc=$?
+[ "$rc" -eq 1 ] && echo "$out" | grep -q "may not grow" && ! echo "$out" | grep -q "not in baseline" \
+  && ok "V6 改名后增长仍拦" || bad "V6 增长应拦 (rc=$rc out=$out)"
+
+# V7 改名 commit 后（暂存窗口关闭）verify 拦, 且指引重生成基线（check 已无法继承）
+mkrepo
+mkdir -p "$T/src"
+printf 'class R {\n  // keep\n}\n' > "$T/src/R.java"
+BASE
+BASEF="$T/.lefthook/comment-baseline.json"
+git -C "$T" -c commit.gpgsign=false commit -qm base
+git -C "$T" mv src/R.java src/R2.java
+git -C "$T" -c commit.gpgsign=false commit -qm rename
+verify_run
+[ "$rc" -eq 1 ] && echo "$out" | grep -q "R2.java" && echo "$out" | grep -q "重生成基线" \
+  && ! echo "$out" | grep -q "用 check 继承" \
+  && ok "V7 改名已提交 verify 拦并指引重生成" || bad "V7 应拦且指引 (rc=$rc out=$out)"
+
+# V8 同一提交里改 baseline 旧路径 key → verify 绿
+sed -i '' 's|src/R\.java|src/R2.java|' "$BASEF"
+git -C "$T" add src/R2.java "$T/.lefthook/comment-baseline.json"
+git -C "$T" -c commit.gpgsign=false commit -qm rekey
+verify_run
+[ "$rc" -eq 0 ] && ok "V8 改 key 同提交后 verify 绿" || bad "V8 应放行 (rc=$rc out=$out)"
+
+# V9 畸形基线: ABORT exit 2, 不炸栈
+mkrepo
+BASEF="$T/.lefthook/comment-baseline.json"
+mkdir -p "$T/.lefthook"
+printf 'not json at all\n' > "$BASEF"
+verify_run
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "ABORT" && ! echo "$out" | grep -q "Traceback" \
+  && ok "V9 畸形基线 ABORT exit 2" || bad "V9 应 ABORT exit 2 (rc=$rc out=$out)"
+
+# V9b 合法 JSON 但顶层非 object: ABORT exit 2（TypeError 族也要接住）
+printf '[]\n' > "$BASEF"
+verify_run
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "ABORT" && ! echo "$out" | grep -q "Traceback" \
+  && ok "V9b 顶层非 object ABORT exit 2" || bad "V9b 应 ABORT exit 2 (rc=$rc out=$out)"
+
+# S6b sync 同款: 顶层非 object ABORT exit 2
+sync_run
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "ABORT" && ! echo "$out" | grep -q "Traceback" \
+  && ok "S6b sync 顶层非 object ABORT exit 2" || bad "S6b 应 ABORT exit 2 (rc=$rc out=$out)"
+
+# V10 tracked 文件工作树缺失（未暂存的删除）: 跳过不炸栈
+mkrepo
+mkdir -p "$T/src"
+printf 'class A {\n  // note one\n}\n' > "$T/src/A.java"
+BASE
+BASEF="$T/.lefthook/comment-baseline.json"
+rm "$T/src/A.java"
+verify_run
+[ "$rc" -eq 0 ] && echo "$out" | grep -q "verify: ok" && ok "V10 工作树缺失文件跳过" || bad "V10 应跳过 (rc=$rc out=$out)"
+
+# V11 非 ASCII 路径改名继承（-z 解析，git 默认 quotePath 会给非 -z 输出加引号）
+mkrepo
+mkdir -p "$T/src"
+printf 'class N {\n  // zh note\n}\n' > "$T/src/中文.java"
+git -C "$T" add -A && git -C "$T" -c commit.gpgsign=false commit -qm base
+BASE
+BASEF="$T/.lefthook/comment-baseline.json"
+git -C "$T" mv "$T/src/中文.java" "$T/src/中文2.java"
+out=$(gate "src/中文2.java" 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ! echo "$out" | grep -q "not in baseline" \
+  && ok "V11 非 ASCII 改名继承基线" || bad "V11: rc=$rc out=$out"
+
+# V12 tracked 悬空符号链接: verify fail-closed 拒读（exists 假阴不跳过）
+mkrepo
+mkdir -p "$T/src"
+printf 'class A {\n  // keep\n}\n' > "$T/src/A.java"
+ln -s /nonexistent/nowhere "$T/src/B.java"
+git -C "$T" add -A
+BASE 2>/dev/null
+BASEF="$T/.lefthook/comment-baseline.json"
+verify_run
+[ "$rc" -eq 1 ] && echo "$out" | grep -q "symlink" \
+  && ok "V12 悬空符号链接 fail-closed" || bad "V12: rc=$rc out=$out"
+
+# V13 基线本身是失效符号链接: ABORT exit 2, 不是 not-armed 放行
+mkrepo
+mkdir -p "$T/src"
+printf 'class A {\n  // keep\n}\n' > "$T/src/A.java"
+git -C "$T" add -A
+BASE 2>/dev/null
+BASEF="$T/.lefthook/comment-baseline.json"
+rm "$BASEF"
+ln -s /nonexistent/nowhere "$BASEF"
+verify_run
+[ "$rc" -eq 2 ] && echo "$out" | grep -q "ABORT" && ! echo "$out" | grep -q "not armed" \
+  && ok "V13 失效符号链接基线 ABORT exit 2" || bad "V13: rc=$rc out=$out"
 
 echo
 echo "pass=$PASS fail=$FAIL"

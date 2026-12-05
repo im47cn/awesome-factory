@@ -7,6 +7,7 @@ Subcommands
   baseline --repo DIR --out FILE            per-file comment line counts (ratchet)
   check    --repo DIR --baseline FILE [f..] fail when a file exceeds its baseline
   sync     --repo DIR --baseline FILE       regenerate baseline if it drifted after a merge
+  verify   --repo DIR --baseline FILE       full-tree ratchet check (pre-push / CI opt-in)
 
 The lexer understands //, /* */, /** */, string literals, char literals and
 Java 15 text blocks, so `//` inside a URL or a string is never touched.
@@ -28,6 +29,21 @@ def tracked_java(repo):
         capture_output=True, check=True,
     ).stdout
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
+
+
+def staged_renames(repo):
+    """Staged renames as new path -> old path (baselines are keyed by path)."""
+    # -z: 非 ASCII/特殊字符路径在文本模式会被 C 风格引号转义, 解析即错位
+    out = subprocess.run(
+        ["git", "-C", repo, "diff", "--cached", "-M", "-z", "--name-status", "--diff-filter=R"],
+        capture_output=True,
+    ).stdout
+    parts = out.decode("utf-8", "surrogateescape").split("\0")
+    renames = {}
+    for i in range(0, len(parts) - 2, 3):
+        if parts[i].startswith("R"):
+            renames[parts[i + 2]] = parts[i + 1]
+    return renames
 
 
 def line_starts(src):
@@ -487,6 +503,7 @@ def cmd_check(args):
     with open(args.baseline, encoding="utf-8") as f:
         base = json.load(f)["files"]
     files = args.files or tracked_java(args.repo)
+    renames = staged_renames(args.repo)
     bad = []
     for rel in files:
         if not rel.endswith(".java") or not os.path.exists(os.path.join(args.repo, rel)):
@@ -501,6 +518,9 @@ def cmd_check(args):
         for _, s, e in lex(src):
             hit.update(range(pos(starts, s)[0], pos(starts, max(e - 1, s))[0] + 1))
         c, b = len(hit), base.get(rel)
+        if b is None and rel in renames:
+            # 纯改名：沿用旧路径的基线，避免"改名 = 新文件"的误报
+            b = base.get(renames[rel])
         if b is None and c:
             bad.append(f"{rel}: {c} comment lines (file not in baseline)")
         elif b is not None and c > b:
@@ -513,6 +533,52 @@ def cmd_check(args):
     print(f"comment-gate: ok ({len(files)} file(s) checked)")
 
 
+def cmd_verify(args):
+    # lexists: 失效符号链接基线不能当 "not armed" 静默放行（open 会以 OSError 进 ABORT）
+    if not os.path.lexists(args.baseline):
+        print("comment-gate: no baseline -> not armed, pass")
+        return
+    try:
+        with open(args.baseline, "rb") as f:
+            doc = json.loads(f.read().decode("utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("files"), dict):
+            raise ValueError('"files" must be an object')
+        base = doc["files"]
+        for rel, v in base.items():
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"bad count for {rel}: {v!r}")
+    except (ValueError, KeyError, TypeError, OSError, UnicodeDecodeError) as e:
+        print(f"comment-gate: ABORT malformed baseline {args.baseline}: {e}", file=sys.stderr)
+        sys.exit(2)
+    files = tracked_java(args.repo)
+    tracked = set(files)
+    bad = []
+    for rel in files:
+        if not os.path.lexists(os.path.join(args.repo, rel)):
+            continue
+        try:
+            src = read_src(os.path.join(args.repo, rel))
+        except (SrcRefused, OSError) as e:
+            bad.append(str(e))
+            continue
+        starts = line_starts(src)
+        hit = set()
+        for _, s, e in lex(src):
+            hit.update(range(pos(starts, s)[0], pos(starts, max(e - 1, s))[0] + 1))
+        c, b = len(hit), base.get(rel)
+        if b is None and c:
+            bad.append(f"{rel}: {c} comment lines (file not in baseline)")
+        elif b is not None and c > b:
+            bad.append(f"{rel}: {c} > baseline {b}")
+    if bad:
+        print("comment-gate verify: 全树越过基线（改名请同步改 baseline 旧路径 key 或重生成基线；新增文件请重生成基线）：", file=sys.stderr)
+        for x in bad:
+            print("  " + x, file=sys.stderr)
+        sys.exit(1)
+    stale = sum(1 for p in base if p not in tracked)
+    print(f"comment-gate verify: ok ({len(files)} file(s), {stale} stale baseline entr{'y' if stale == 1 else 'ies'})")
+
+
 def cmd_sync(args):
     if not os.path.exists(args.baseline):
         print("comment-gate: no baseline -> not armed, pass (generate one with the baseline subcommand)")
@@ -521,16 +587,17 @@ def cmd_sync(args):
                       capture_output=True).returncode != 0:
         print("comment-gate: no HEAD commit; sync reconciles a merge and needs one", file=sys.stderr)
         sys.exit(1)
-    with open(args.baseline, "rb") as f:
-        old = f.read()
     try:
-        old_files = json.loads(old.decode("utf-8"))["files"]
-        if not isinstance(old_files, dict):
-            raise ValueError('"files" is not an object')
+        with open(args.baseline, "rb") as f:
+            old = f.read()
+        doc = json.loads(old.decode("utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("files"), dict):
+            raise ValueError('"files" must be an object')
+        old_files = doc["files"]
         for rel, v in old_files.items():
             if isinstance(v, bool) or not isinstance(v, int) or v < 0:
                 raise ValueError(f"bad count for {rel}: {v!r}")
-    except (ValueError, KeyError, UnicodeDecodeError) as e:
+    except (ValueError, KeyError, TypeError, OSError, UnicodeDecodeError) as e:
         print(f"comment-gate: ABORT malformed baseline {args.baseline}: {e}", file=sys.stderr)
         sys.exit(2)
     counts = head_comment_lines(args.repo)
@@ -557,6 +624,7 @@ def main():
     s = sub.add_parser("baseline"); s.add_argument("--repo", required=True); s.add_argument("--out", required=True); s.set_defaults(fn=cmd_baseline)
     s = sub.add_parser("check"); s.add_argument("--repo", required=True); s.add_argument("--baseline", required=True); s.add_argument("files", nargs="*"); s.set_defaults(fn=cmd_check)
     s = sub.add_parser("sync"); s.add_argument("--repo", required=True); s.add_argument("--baseline", required=True); s.set_defaults(fn=cmd_sync)
+    s = sub.add_parser("verify"); s.add_argument("--repo", required=True); s.add_argument("--baseline", required=True); s.set_defaults(fn=cmd_verify)
     args = ap.parse_args()
     args.fn(args)
 
