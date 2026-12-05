@@ -277,6 +277,79 @@ ${out}
          echo "    holdout 输出无法解析为 JSON（见 factory_lib.parse_agent_json）" >&2; return 1; }
 }
 
+# --- 失败账本（docs/factory-impossible.md）：机械追加一行，fail-safe ---
+# append_impossible <holdout FAIL|triage reject|chain-abort> [chain-abort 的退出码]
+# - 恒 return 0：账本写入失败只告警，绝不改变链的退出结果
+# - 同一链进程只写一次（IMPOSSIBLE_LOGGED）：holdout FAIL 先写，EXIT trap 的
+#   chain-abort 见标志即跳过，同一死因不记两行；跨进程按「日期+issue+来源+轮次」
+#   grep 去重（同日同轮重跑只记一行，跨轮/跨日各记一行——与 chain-history 每轮
+#   一行 `holdout round=` 的分母粒度对齐，供「同死因≥3 次」复盘计数）
+# - 死因：holdout FAIL 取 holdout.json 的 evidence 前 200 字符（residual_risk 附后）；
+#   triage reject 取 triage.json 的 reasons 合并前 200 字符；
+#   chain-abort 取退出码与轮次（详细原因见 chain-history）
+# - 标题/死因经 | 与换行清洗，不破坏表格
+# 注意：本函数常在 `|| true` 上下文调用，errexit 在其内失效，故每个可失败命令
+# 显式兜底，不依赖 set -e。
+append_impossible() {
+  local src="$1" rc="${2:-}" ledger day title cause
+  ledger="${REPO}/docs/factory-impossible.md"
+  if [ "${IMPOSSIBLE_LOGGED:-0}" = 1 ]; then return 0; fi
+  day="$(date -u +%Y-%m-%d)"
+  title="$(json_field "${DIR}/issue.json" title "?" 2>/dev/null)" || title="?"
+  title="$(printf '%s' "${title}" | tr '\n\r|' '  /')" || title="?"
+  # 去重键含轮次（Sourcery #3）：分子=账本行，分母=chain-history 的
+  # `holdout round=` 行——同日同 issue 的多轮 FAIL 各记一行，粒度才对齐
+  if awk -v k="| ${day} | ${src} | #${ISSUE} " -v r=" round=${ROUND:-0}" \
+      'index($0, k) && index($0, r) { found = 1 } END { exit !found }' \
+      "${ledger}" 2>/dev/null; then
+    IMPOSSIBLE_LOGGED=1; return 0
+  fi
+  if [ "${src}" = "holdout FAIL" ]; then
+    cause="$(python3 - "${DIR}/holdout.json" 2>/dev/null <<'PYL'
+import json, sys
+def clean(v, n):
+    return " ".join(str(v).split()).replace("|", "/")[:n]
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+ev = d.get("evidence") if isinstance(d, dict) else None
+rr = d.get("residual_risk") if isinstance(d, dict) else None
+out = clean(ev, 200) if ev else "holdout 无 evidence"
+if rr and str(rr).strip() not in ("null", "None"):
+    out += "；残余风险: " + clean(rr, 120)
+print(out)
+PYL
+)" || cause=""
+    [ -n "${cause}" ] || cause="holdout FAIL（evidence 不可读，见 chain-history）"
+  elif [ "${src}" = "triage reject" ]; then
+    cause="$(python3 - "${DIR}/triage.json" 2>/dev/null <<'PYL'
+import json, sys
+def clean(v, n):
+    return " ".join(str(v).split()).replace("|", "/")[:n]
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+rs = d.get("reasons") if isinstance(d, dict) else None
+out = clean("；".join(str(r) for r in rs), 200) if rs else ""
+print(out or "triage reject（reasons 不可读）")
+PYL
+)" || cause=""
+    [ -n "${cause}" ] || cause="triage reject（reasons 不可读，见 chain-history）"
+  else
+    cause="chain-abort exit=${rc:-?} round=${ROUND:-0}"
+  fi
+  case "${src}" in
+    chain-abort) : ;;  # 死因里已带 round=
+    *) cause="${cause} round=${ROUND:-0}" ;;
+  esac
+  if [ ! -f "${ledger}" ]; then
+    printf '%s\n' '# factory 失败账本' '' '| 日期 | 来源 | issue | 死因 | 后续动作 | 链接 |' '|---|---|---|---|---|---|' 2>/dev/null > "${ledger}" || true
+  fi
+  if printf '| %s | %s | #%s %s | %s | 待裁决（重投 / 放弃 / 改需求） | [工件](../.factory/artifacts/issue-%s/) |\n' \
+      "${day}" "${src}" "${ISSUE}" "${title}" "${cause}" "${ISSUE}" 2>/dev/null >> "${ledger}"; then
+    echo "  [ledger] 失败账本 +1（${src}）→ docs/factory-impossible.md"
+    IMPOSSIBLE_LOGGED=1   # 仅写成功才置位（Sourcery #13）：写失败留给 trap 重试
+  else
+    echo "  [warn] 失败账本写入失败（可观测性降级，链继续；trap 会再试一次）" >&2
+  fi
+  return 0
+}
 
 # --- 预备：拉取 issue 原文（唯一一次读不可信文本的地方，落盘供节点读） ---
 if [ "${DRY}" = 0 ]; then
@@ -392,7 +465,7 @@ if [ "${DRY}" = 0 ]; then
   #   或作为人工债务可见。lease_cleanup 收心跳+放租约，放清理链末尾。
   # D1: 本 trap 覆盖早期放锁 trap，故自带锁释放；派发链 MANUAL_LOCK=0 不动锁
   # shellcheck disable=SC2154  # rc 于本 trap 行内由 rc=$? 赋值，shellcheck 不解析 trap 字符串
-  trap 'rc=$?; set +e; write_ledger "${rc}"; if [ "${rc}" -ne 0 ]; then printf "chain-abort %s round=%s exit=%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${ROUND}" "${rc}" >> "${DIR}/chain-history" 2>/dev/null || true; fi; if [ "${rc}" -ne 0 ] && [ "$(git -C "${REPO}" rev-list --count ${BASE_BRANCH}.."${BRANCH}" 2>/dev/null || echo 0)" -gt 0 ]; then git -C "${REPO}" push --force --no-verify origin "${BRANCH}" >/dev/null 2>&1 && echo "  [salvage] 失败链产出已推送 origin/${BRANCH}" || echo "  [warn] 失败链产出推送失败，产出仅在本地分支 ${BRANCH}" >&2; fi; salvage_wip "${rc}"; git -C "${REPO}" worktree remove --force "${WT}" >/dev/null 2>&1 || true; [ "${rc}" -ne 0 ] && { issue_label remove factory:triaging; issue_label remove factory:accepted; issue_label remove factory:in-progress; }; lease_cleanup; [ "${MANUAL_LOCK}" = 1 ] && rm -rf "${LOCKDIR:-}" 2>/dev/null' EXIT
+  trap 'rc=$?; set +e; write_ledger "${rc}"; if [ "${rc}" -ne 0 ]; then printf "chain-abort %s round=%s exit=%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${ROUND}" "${rc}" >> "${DIR}/chain-history" 2>/dev/null || true; append_impossible chain-abort "${rc}" || true; fi; if [ "${rc}" -ne 0 ] && [ "$(git -C "${REPO}" rev-list --count ${BASE_BRANCH}.."${BRANCH}" 2>/dev/null || echo 0)" -gt 0 ]; then git -C "${REPO}" push --force --no-verify origin "${BRANCH}" >/dev/null 2>&1 && echo "  [salvage] 失败链产出已推送 origin/${BRANCH}" || echo "  [warn] 失败链产出推送失败，产出仅在本地分支 ${BRANCH}" >&2; fi; salvage_wip "${rc}"; git -C "${REPO}" worktree remove --force "${WT}" >/dev/null 2>&1 || true; [ "${rc}" -ne 0 ] && { issue_label remove factory:triaging; issue_label remove factory:accepted; issue_label remove factory:in-progress; }; lease_cleanup; [ "${MANUAL_LOCK}" = 1 ] && rm -rf "${LOCKDIR:-}" 2>/dev/null' EXIT
 else
   echo "[dry-run] hosting issue view #${ISSUE} → ${DIR}/issue.json"
   echo "[dry-run] label: +factory:triaging（裁决后 → accepted|rejected）"
@@ -421,6 +494,7 @@ if [ "${DRY}" = 0 ]; then
     # 落标 + 判据回执一次收口（回执语义/失败分级见 factory-lib.sh）
     issue_reject "factory:triaging,factory:in-progress" "${DIR}/triage.json" || exit 1
     echo "triage=${VERDICT}，链终止"
+    append_impossible "triage reject" || true
     exit 0
   fi
 
@@ -435,6 +509,11 @@ if [ "${DRY}" = 0 ]; then
 fi
 run_node prime
 run_node plan
+if [ "${DRY}" = 0 ]; then
+  # 档位必填（Sourcery #10）：prompt 要求声明 multiplier，没人验就等于可选
+  python3 "${REPO}/.factory/factory_lib.py" plan-check "${DIR}/plan.json" \
+    || { echo "plan.json 缺合法 multiplier 档位，链终止" >&2; exit 1; }
+fi
 
 # --- 4-5. implement ↔ review（ralph 修复轮）---
 # review 把可行动发现落盘 ralph-todo.md；脚本以文件非空为确定性回流信号：
@@ -555,7 +634,7 @@ if verdict not in ("PASS", "FAIL") or not isinstance(evidence, str) or not evide
 print(f"holdout round={sys.argv[2]} verdict={verdict} evidence={evidence[:200]}")
 PYA
   [ "$(json_field "${DIR}/holdout.json" verdict)" = PASS ] \
-    || { echo "holdout=FAIL，链终止（不建 PR；evidence 已存 chain-history）"; exit 1; }
+    || { echo "holdout=FAIL，链终止（不建 PR；evidence 已存 chain-history）"; append_impossible "holdout FAIL" || true; exit 1; }
 fi
 
 # --- 7.5 零改动轮收官：无 diff 即无 PR（issue #165 round-4 实证） ---

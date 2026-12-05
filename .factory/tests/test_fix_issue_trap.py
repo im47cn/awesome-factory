@@ -46,6 +46,7 @@ git() {
 }
 issue_label() { echo "label:$*" >> "$CALLS"; }
 lease_cleanup() { echo "lease:cleanup" >> "$CALLS"; }
+append_impossible() { echo "impossible:$*" >> "$CALLS"; }
 trap '__PAYLOAD__' EXIT
 exit __RC__
 """
@@ -155,6 +156,14 @@ def test_no_chain_abort_on_success():
     """成功链不落 chain-abort 行——成功证据由 holdout 行承载，不双写。"""
     _, _, history = _run_trap(rc=0, count="3")
     assert not history
+
+
+def test_impossible_ledger_appended_on_failure_only():
+    """失败账本：rc≠0 追加 chain-abort 行，成功链不写。"""
+    lines, _, _ = _run_trap(rc=1, count="0")
+    assert "impossible:chain-abort 1" in lines
+    lines, _, _ = _run_trap(rc=0, count="3")
+    assert not [ln for ln in lines if ln.startswith("impossible:")]
 
 
 def test_salvage_wip_before_worktree_removal():

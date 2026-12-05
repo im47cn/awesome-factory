@@ -468,6 +468,21 @@ dispatch 在 fail-closed 上空转。
 - needs-fix 重派复用 `fix-issue.sh`（`worktree add -B` 重置既有分支），
   全节点重跑；链内断点续跑（resume）未实现。
 
+### 重签量化标准（2026-12 起）
+
+重签是新的签名事件：在 `.factory/metrics/auto-merge-unlocked` 追加新的 `re-signed:` 与 note 记录（**append-only，历史签名行逐字保留**），证据另存 `.factory/mutations/EVIDENCE-<日期>.md`。逐项核对：
+
+| 项 | 数据源 | 通过条件 | 阈值 |
+|---|---|---|---|
+| mutation kill rate | `python3 .factory/mutations/run.py` | 不低于上次重签口径（12/12） | 硬门槛 |
+| 回滚率 | `.factory/metrics/daily-regression.jsonl` 最近 14 天 `revert`（指标行本身即 14 天窗口，回滚率分母 = 该窗口的 merged） | `revert.merged > 0` 时 `reverted / merged ≤ 10%` | 初始值，有数据后调整 |
+| holdout FAIL 率 | `docs/factory-impossible.md` 中 holdout FAIL 行数 / 同期 chain-history 的 `holdout round=` 行数 | ≤ 30% | 初始值；分母目前需人工汇总 artifacts，无自动脚本 |
+| 决策延迟 | `decision.median_hours` | 仅记录 | 参考值，不作门槛 |
+
+指标行里的 `"revert":{"error":…}` / `"decision":{"error":…}` 表示该项**没测到**（工具缺失、执行失败、基线分支不可判定或数据源触顶），与数值 0 不同，同样按 N/A 处理。
+
+数据不足（fail-closed）：`revert.merged == 0` 或 `samples == 0` 时该项标 **N/A** 并写明原因，不计为通过。含 N/A 的重签需人类明确裁决并写明理由，不能由脚本自动放行。
+
 ## 多会话并行协议（worktree 隔离 + 分支约定）
 
 工厂链在独立 worktree（`${仓库}/.factory/worktrees/issue-N`，fix-issue.sh
