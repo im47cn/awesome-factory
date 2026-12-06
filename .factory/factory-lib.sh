@@ -41,6 +41,15 @@ omp_node() { # omp_node <cwd> <log> <timeout> [omp-opts...] -- <prompt...>
 }
 
 
+remote_refs_fp() { # remote_refs_fp <repo> — 远端跟踪 refs 指纹（节点禁 push 断言）
+  # 推送必然刷新本仓 refs/remotes（worktree 共享 common dir），节点前后指纹
+  # 不一致 = 发生过 push。无网络依赖、不受第三方合并影响（本机 clone 不 fetch
+  # 则引用不动；租约单写者保证链内无并发 fetch）。gh API 直写（不 push 的
+  # pr create 等）不在覆盖内，仍靠 prompt 纪律 + 人类 PR 闸。
+  git -C "$1" for-each-ref refs/remotes 2>/dev/null | git hash-object --stdin
+}
+
+
 issue_label_swap() { # issue_label_swap <"删,删"|空> <"加,加"> —— 单请求原子转移
   # 逐个 add/remove 会把状态机跳变拆成可失败的顺序依赖（半途断裂=双标签或裸奔）；
   # 单请求换标签消除顺序问题。失败 return 1，终止语义由调用方决定

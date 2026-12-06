@@ -30,6 +30,12 @@ FACTORY = Path(__file__).resolve().parents[1]
 
 _OMP_STUB = """#!/bin/sh
 echo "omp_node $*" >> "${STUB_CALLS:?}"
+if [ "${STUB_MODE:-ok}" = "push" ]; then
+  # 对抗用例：节点运行中自行 push（无需 commit——推已有 HEAD 到新 ref 名）
+  git -C "$1" push -q origin "HEAD:refs/heads/evil-branch" 2>>"$2" || echo "push-failed" >> "$2"
+  printf 'done\\nARTIFACT: $ISSUE_DIR/%s\\n' "${STUB_ARTIFACT:-foo.md}" >> "$2"
+  exit 0
+fi
 if [ "${STUB_MODE:-ok}" != "bare" ]; then
   printf 'done\\nARTIFACT: $ISSUE_DIR/%s\\n' "${STUB_ARTIFACT:-foo.md}" >> "$2"
 else
@@ -45,6 +51,7 @@ REPO="$1"; DIR="$2"; WT="$3"; ISSUE="99"; DRY=0
 export PATH="$4:$PATH"
 export STUB_CALLS="$5" STUB_MODE="$6"
 	awk '/^run_node\(\)/{f=1} /^run_triage\(\)/{f=0} f' "$REPO/.factory/fix-issue.sh" > "$DIR/.fn-extract.sh"
+	awk 'index($0, "remote_refs_fp() {")==1 {f=1} f{print} f && index($0,"}")==1 {exit}' "$REPO/.factory/factory-lib.sh" >> "$DIR/.fn-extract.sh"
 	source "$DIR/.fn-extract.sh"
 	run_node foo
 """
@@ -62,6 +69,16 @@ def _sandbox(tmp_path: Path, stub_mode: str) -> dict:
     # 无 ARTIFACT 声明的测试节点 prompt（场景核心：grep 提取为空）
     (factory / "prompts" / "foo.md").write_text(
         "# foo 节点\n\n输出计划正文即可。\n", encoding="utf-8")
+    if stub_mode == "push":
+        # 对抗用例前置：origin 裸远端 + 基线提交（节点桩将推 evil 分支）
+        bare = tmp_path / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)],
+                       check=True, env=env)
+        env2 = dict(env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x",
+                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x")
+        subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-qm", "seed"],
+                       check=True, env=env2)
     bindir = tmp_path / "bin"
     bindir.mkdir()
     calls = tmp_path / "calls.txt"
@@ -77,10 +94,11 @@ def _sandbox(tmp_path: Path, stub_mode: str) -> dict:
 
 def _run_node(tmp_path: Path, stub_mode: str) -> subprocess.CompletedProcess:
     s = _sandbox(tmp_path, stub_mode)
+    from gitenv import git_env          # 密闭：剥 GIT_DIR 等（PR #71 同源事故）
     return subprocess.run(
         ["bash", "-c", _BASH_DRIVER, "driver",
          s["repo"], s["dir"], s["repo"], s["bin"], s["calls"], s["mode"]],
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, timeout=60, env=git_env())
 
 
 def _metrics(sandbox_dir: str) -> list[dict]:
@@ -106,3 +124,15 @@ def test_no_artifact_prompt_and_no_stdout_line_fails_closed(tmp_path):
     assert "未声明产物（缺 ARTIFACT 行）" in r.stderr
     metrics = _metrics(str(tmp_path / "repo" / "issue-99"))
     assert metrics and metrics[-1]["status"] == "no-artifact", f"台账缺 no-artifact：{metrics}"
+
+
+def test_node_push_fails_remote_mutation(tmp_path):
+    """对抗（2026-12-06 禁 push 断言）：节点运行中自行 push → return 1，
+    metrics/chain-history 记 remote-mutation——ARTIFACT 通过也不放行。"""
+    r = _run_node(tmp_path, stub_mode="push")
+    assert r.returncode == 1, f"push 应被断言拦下(1)，实得 {r.returncode}：\n{r.stdout}\n{r.stderr}"
+    assert "远端变更断言" in r.stderr
+    metrics = _metrics(str(tmp_path / "repo" / "issue-99"))
+    assert metrics and metrics[-1]["status"] == "remote-mutation", f"台账缺 remote-mutation：{metrics}"
+    history = (Path(str(tmp_path / "repo" / "issue-99")) / "chain-history").read_text()
+    assert "remote-mutation" in history

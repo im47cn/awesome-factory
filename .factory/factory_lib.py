@@ -477,10 +477,11 @@ def repo_vars_text() -> str:
     if (dg := docstring_gate_cmd()) is not None:
         lines.append(f"- docstring 门命令: {dg}")
     if "pr_review_skills" in _LOCAL_CFG:
-        # 键存在即严格校验（与 local-list 同规）：值损坏 fail-closed；
-        # 键缺失 = 本仓无守卫技能面（如纯后端仓），合法省略该行。
-        skills = _local_str_list("pr_review_skills")
-        lines.append(f"- 守卫技能（PR 评审选配面）: {'、'.join(skills)}")
+        # 空数组 = 本仓无守卫技能面（factory-init golden 默认），合法省略该行；
+        # 键缺失同样合法省略。非空但类型损坏（含 [""]/"x"/0/{}）仍 fail-closed。
+        if _LOCAL_CFG["pr_review_skills"] != []:
+            skills = _local_str_list("pr_review_skills")
+            lines.append(f"- 守卫技能（PR 评审选配面）: {'、'.join(skills)}")
     return "\n".join(lines)
 
 
