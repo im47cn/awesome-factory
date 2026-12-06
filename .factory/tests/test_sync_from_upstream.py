@@ -536,3 +536,36 @@ class TestPR106ReviewRegressions:
         data = json.loads(lock.read_text(encoding="utf-8"))
         assert data["upstream"] == str(up), "旧锁缺 upstream 须回填（评论 4）"
         assert data["anchor"] == anchor
+
+
+class TestInstallPointStaleness:
+    """锁锚点冻结 ≠ 已追平：--check 必须单独报「落后上游」（finding 2026-12-06）。
+
+    漂移语义刻意保持 lock 相对——它答的是「本地是否热修了 full 面」，与
+    「安装点多久没动」是两个问题；混成一个会让热修与落后不可区分。落后
+    因此单独出一行，否则缺省 --anchor 的检查会把长期未追平判成健康。
+    """
+
+    def test_check_reports_behind_upstream(self, repos):
+        up, dn, _ = repos
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["bash", str(dn / ".factory/sync-from-upstream.sh"), str(up), *args],
+                cwd=dn, env=_run_env(), capture_output=True, text=True)
+
+        assert run("--apply", "--anchor", "main").returncode == 0
+        clean = run("--check")          # 不传 --anchor → 走锁锚点
+        assert clean.returncode == 0, clean.stdout + clean.stderr
+        assert "与本仓安装点" in clean.stdout
+        assert "落后上游" not in clean.stderr, "同锚点不得报落后"
+
+        (up / ".factory/tools/x.sh").write_text(
+            "#!/usr/bin/env bash\nfalse\n", encoding="utf-8")
+        _git(up, "add", "-A")
+        _git(up, "commit", "-qm", "upstream advance")
+
+        behind = run("--check")
+        assert behind.returncode == 0, "落后不是本地热修，不改变漂移语义"
+        assert "落后上游" in behind.stderr, behind.stdout + behind.stderr
+        assert "多 1 个提交" in behind.stderr

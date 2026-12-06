@@ -414,7 +414,8 @@ M2 **不复用 fix-issue 链**，而用与 validate-pr 同构的确定性 PR 流
 2. **分诊（零 LLM，确定性）**：full 漂移 → 机器可执行；local 漂移 →
    `gh issue create` 落 needs-human（正文附 diff 摘要）——local 面是
    语义决策，不可自动合并，等于 triage 判据 c 的周界语义在同步面的投影。
-3. **执行（full 漂移）**：`sync --apply` → 本仓 gauntlet → 独立分支
+3. **执行（full 漂移）**：`sync --apply` → 本仓同步门（`factory-local.json`
+   `final_gate_cmd`，ADR-009 数据面）→ 独立分支
    `factory/sync-<锚点短SHA>` push --no-verify → `gh pr create`
    （factory:needs-review）→ 人工合并。
 4. **护栏**：
@@ -422,8 +423,8 @@ M2 **不复用 fix-issue 链**，而用与 validate-pr 同构的确定性 PR 流
      旧脚本；下一轮生效。
    - 幂等：PR head 分支名含锚点 SHA，同锚点重跑 push 同分支（PR 自动
      更新），不叠加 PR。
-   - fail-closed：gauntlet 红不 push，漂移保留人工介入。
-   - 成本：全程零 LLM 节点，只有 git/gh/gauntlet。
+   - fail-closed：同步门红不 push（并回退本次 apply），漂移保留人工介入。
+   - 成本：全程零 LLM 节点，只有 git/gh/同步门命令。
 5. **M3 触发升级**：上游 merge 的 GitHub Action 发 `repository_dispatch`，
    下游收即跑一轮 M2 检查——漂移窗口从「下个 cron tick」缩到分钟级。
 

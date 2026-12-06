@@ -232,11 +232,29 @@ fi
 }
 
 # --- 7. 上游门禁：红 → 不开 PR，只收报告 ---
-# gauntlet（不是纯 pytest 门）: 2026-08-22 事故——适配节点产出 BRANCH 未定义
-# （SC2154）的 fix-issue.sh 逃过纯 pytest 门禁; gauntlet 的 .factory shell 三层
-# （syntax/lint -S warning/inline-python）正是为该逃逸所补。pytest 层两者等价。
-say "==> 上游门禁: tools/gauntlet.sh"
-if (cd "$WT" && sh tools/gauntlet.sh) \
+# 两条都要（2026-08-22 事故：适配节点产出 BRANCH 未定义 SC2154 的
+# fix-issue.sh，纯 pytest 门禁放行了它）：
+#   a) 上游仓 factory-local.json 的 final_gate_cmd——门命令逐仓数据化
+#      （ADR-009），不再硬编码 tools/gauntlet.sh（该脚本 2026-09-29 迁出
+#      本仓，上游已无此文件 → 旧实现 rc=127 必红，反哺链结构性死）
+#   b) .factory/tools 的 shell 语法层（bash -n）：a 在上游当前只覆盖 pytest，
+#      正是事故逃逸的那一层
+say "==> 上游门禁: final_gate_cmd + shell 语法层"
+SRC_GATE="$(python3 -c '
+import json, sys
+try: print(json.load(open(sys.argv[1]))["final_gate_cmd"])
+except Exception: pass' "$WT/.factory/factory-local.json" 2>/dev/null || true)"
+if [ -z "$SRC_GATE" ]; then
+  abandon
+  die "上游 factory-local.json 缺 final_gate_cmd——门不可解析，未开 PR（fail-closed）"
+fi
+read -r -a SRC_GATE_ARGS <<< "$SRC_GATE"
+if (cd "$WT" \
+    && for _f in .factory/*.sh tools/*.sh; do
+         [ -f "$_f" ] || continue
+         bash -n "$_f" || exit 1
+       done \
+    && "${SRC_GATE_ARGS[@]}") \
     > "$FB_DIR/gate.log" 2>&1; then
   say "✓ 上游门禁绿（$FB_DIR/gate.log）"
 else
@@ -261,7 +279,7 @@ PR_BODY="$FB_DIR/pr-body.md"
   done
   echo '```'
   echo
-  echo "适配说明: 见 ARTIFACT；上游门禁 gauntlet 全层绿。"
+  echo "适配说明: 见 ARTIFACT；上游门禁（final_gate_cmd + shell 语法层）绿。"
 } > "$PR_BODY"
 # base 显式（PR #116）：上游 fetch/补基硬编码 main，不猜 gh 默认分支
 PR_URL="$(FACTORY_HOSTING=github python3 "${REPO}/.factory/hosting.py" pr create \
