@@ -35,6 +35,19 @@ TRIAGE = _func_body("run_triage")
 HOLDOUT = _func_body("run_holdout")
 RUN_NODE = _func_body("run_node")
 
+
+def _lib_func_body(name: str) -> str:
+    lines = (FACTORY / "factory-lib.sh").read_text(encoding="utf-8").splitlines()
+    start = next((i for i, l in enumerate(lines)
+                  if l.startswith(name + "() {")), None)
+    assert start is not None, f"factory-lib.sh 缺 {name} 定义——锚定失效即红"
+    end = next((i for i in range(start + 1, len(lines)) if lines[i] == "}"), None)
+    return "\n".join(lines[start:end + 1])
+
+
+# run_node 引用的真身（run_node 2026-12-06 起调 remote_refs_fp 做禁 push 断言）
+REMOTE_REFS_FP = _lib_func_body("remote_refs_fp")
+
 _OMP_STUB = """#!/bin/sh
 case "${STUB_MODE:?}" in
   fail) exit 1 ;;
@@ -63,6 +76,10 @@ def _sandbox(tmp_path: Path) -> str:
                     ignore=shutil.ignore_patterns(
                         "artifacts", "worktrees", "__pycache__", "locks"))
     (repo / "MISSION.md").write_text("mission stub\n", encoding="utf-8")
+    # remote_refs_fp 需真 git 仓（run_node 2026-12-06 起调它做禁 push 断言）
+    import subprocess
+    from gitenv import git_env
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=git_env())
     (repo / ".factory" / "prompts" / "foo.md").write_text(
         "# foo 节点\n\n输出计划正文即可。\n", encoding="utf-8")
     bindir = tmp_path / "bin"
@@ -85,11 +102,12 @@ def _run(tmp_path: Path, func_src: str, call: str, mode: str, setup=None):
     if setup:
         setup(Path(issue_dir))
     drv = tmp_path / "drv.sh"
-    drv.write_text(_DRIVER.replace("__FUNC__", func_src)
+    drv.write_text(_DRIVER.replace("__FUNC__", func_src + "\n" + REMOTE_REFS_FP)
                    .replace("__CALL__", call), encoding="utf-8")
+    from gitenv import git_env          # 密闭：剥 GIT_DIR 等（PR #71 同源事故）
     r = subprocess.run(["/bin/bash", str(drv), str(tmp_path / "repo"),
                         issue_dir, str(tmp_path / "bin"), mode],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60, env=git_env())
     return r, issue_dir
 
 

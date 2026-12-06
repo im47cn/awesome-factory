@@ -693,3 +693,57 @@ class TestRepoVarsPrReviewSkills:
                             {**self._BASE, "pr_review_skills": bad_val})
         with pytest.raises(RuntimeError, match="pr_review_skills"):
             factory_lib.repo_vars_text()
+
+
+class TestRemoteRefsFp:
+    """remote_refs_fp：push 刷新 refs/remotes → 指纹变化；未 push → 不变。
+    真 git 夹具仓 + gitenv 密闭（同 TestDistManifest 防夹具污染形态）。"""
+
+    def _git(self, *args, cwd=None):
+        import subprocess
+        from gitenv import git_env
+        env = {**git_env(), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
+        return subprocess.run(list(args), cwd=cwd, capture_output=True, text=True,
+                              check=True, env=env)
+
+    def _setup_repo(self, tmp_path):
+        remote = tmp_path / "remote.git"
+        wt = tmp_path / "wt"
+        self._git("git", "init", "--bare", "-q", str(remote))
+        self._git("git", "init", "-q", str(wt))
+        (wt / "f.txt").write_text("x")
+        self._git("git", "add", "-A", cwd=str(wt))
+        self._git("git", "commit", "-q", "-m", "init", cwd=str(wt))
+        self._git("git", "-C", str(wt), "remote", "add", "origin", str(remote))
+        self._git("git", "-C", str(wt), "push", "-q", "origin", "HEAD")
+        return str(wt)
+
+    def _fp(self, wt):
+        import subprocess
+        from pathlib import Path
+        from gitenv import git_env
+        lib = Path(__file__).resolve().parents[1] / "factory-lib.sh"
+        r = subprocess.run(
+            ["bash", "-c", f'REPO="{wt}"; source "{lib}"; remote_refs_fp "{wt}"'],
+            capture_output=True, text=True, env=git_env())
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+    def test_no_push_stable(self, tmp_path):
+        wt = self._setup_repo(tmp_path)
+        assert self._fp(wt) == self._fp(wt)
+
+    def test_push_changes_fp(self, tmp_path):
+        from pathlib import Path
+        wt = self._setup_repo(tmp_path)
+        before = self._fp(wt)
+        (Path(wt) / "g.txt").write_text("y")
+        self._git("git", "-C", wt, "add", "-A")
+        self._git("git", "-C", wt, "commit", "-qm", "second")
+        self._git("git", "-C", wt, "push", "-q", "origin", "HEAD")
+        assert self._fp(wt) != before
+
+    def test_fp_is_a_hash(self, tmp_path):
+        wt = self._setup_repo(tmp_path)
+        assert len(self._fp(wt)) == 40

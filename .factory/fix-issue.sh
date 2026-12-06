@@ -156,6 +156,7 @@ $(python3 "${REPO}/.factory/factory_lib.py" repo-vars)
 - issue 编号: ${ISSUE}
 - 节点预算（硬击杀线，编排器 --max-time）: $(node_timeout "${name}")"
   t0=$(date +%s)
+  _refs_fp=$(remote_refs_fp "${WT}")
   # B1: 节点起点标记（产物 mtime 参照）。创建失败也是节点死亡——先落 node-fail
   # 再退（Sourcery 复审）；DIR 整体不可写时 printf 同败，由 trap 的 chain-abort 兜底
   if ! touch "${DIR}/.${name}-t0" 2>/dev/null; then
@@ -166,6 +167,13 @@ $(python3 "${REPO}/.factory/factory_lib.py" repo-vars)
     _node_metric "${name}" "${t0}" "fail" >> "${DIR}/node-metrics.jsonl"
     printf 'node-fail %s round=%s node=%s reason=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${ROUND:-0}" "${name}" "omp-exit" >> "${DIR}/chain-history" 2>/dev/null || true
     echo "    节点 ${name} 失败（详见 ${DIR}/${name}.log）" >&2; return 1
+  fi
+  # 节点禁 push 的机械断言（2026-12-06，事故出处：feedback 节点曾自行 push/开 PR）。
+  # 推送必刷新 refs/remotes（worktree 共享 common dir），指纹不变即无 push。
+  if [ "${_refs_fp}" != "$(remote_refs_fp "${WT}")" ]; then
+    _node_metric "${name}" "${t0}" "remote-mutation" >> "${DIR}/node-metrics.jsonl"
+    printf 'node-fail %s round=%s node=%s reason=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${ROUND:-0}" "${name}" "remote-mutation" >> "${DIR}/chain-history" 2>/dev/null || true
+    echo "    节点 ${name} 触发远端变更断言（检测到 push）" >&2; return 1
   fi
   t1=$(date +%s)
   # B1（2026-09-05）：产物判定由"stdout 含 ARTIFACT: 字面行"改为"prompts 声明的
