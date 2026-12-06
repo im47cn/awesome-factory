@@ -55,7 +55,6 @@ def _write_jfield(tmp: Path) -> None:
     # 真实现体（factory_lib.jfield），避免测试里再写一份语义
     import sys
     sys.path.insert(0, str(FACTORY))
-    import factory_lib
     from factory_lib import jfield
     (tmp / "jfield.py").write_text(
         "import sys\nsys.path.insert(0, %r)\nfrom factory_lib import jfield\nsys.exit(jfield(*sys.argv[1:]))\n"

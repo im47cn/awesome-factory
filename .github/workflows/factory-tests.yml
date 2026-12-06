@@ -20,18 +20,61 @@ jobs:
         with:
           python-version: '3.12'
       # runner 裸环境无 pytest（setup-python 只装解释器，run #36535100047
-      # 实证 1 秒即败：No module named pytest）。套件第三方依赖仅 pytest，
-      # 检查器与 dispatch-watch 自测均 stdlib/git——缺席即硬失败，不降级。
-      - name: Install pytest
-        run: python3 -m pip install pytest
-      - name: 工厂测试套件
-        run: python3 -m pytest .factory/tests -o addopts= -q
+      # 实证 1 秒即败：No module named pytest）。套件第三方依赖：pytest
+      # （主套件）+ pytest-cov（覆盖率门）+ pytest-xdist（并行，ADR-016
+      # 段内保守档 intra:auto → -n auto）。缺席即硬失败，不降级。
+      - name: Install pytest deps
+        run: python3 -m pip install pytest pytest-cov pytest-xdist
+      # 工厂测试套件 = ADR-016 并行门原语（factory_lib.run_parallel_gate）：
+      # 段内 intra:auto 注入 pytest 保守并行档 -n auto（未装 xdist 自动降级
+      # 串行并注记）；同跑覆盖率门（--cov=.factory --cov=tools，阈值=基线
+      # 81.52% 行覆盖取整减 5=76，首次不拦太狠）。失败段日志保留、rc 1 即红。
+      - name: 工厂测试套件（并行门 + 覆盖率门）
+        run: |
+          python3 - <<'EOF'
+          import sys
+          sys.path.insert(0, ".factory")
+          from factory_lib import run_parallel_gate
+          cfg = {
+              "workers": 0,
+              "segments": [{
+                  "tag": "factory-tests",
+                  "name": "工厂测试套件",
+                  "argv": ["$PY", "-m", "pytest", ".factory/tests", "-o", "addopts=", "-q",
+                           "--cov=.factory", "--cov=tools", "--cov-report=term",
+                           "--cov-fail-under=76"],
+                  "intra": "auto",
+                  "stack": "pytest",
+              }],
+          }
+          sys.exit(run_parallel_gate(cfg=cfg))
+          EOF
+      # spec 条款↔测试反向核对门（tools/spec_check.py）。语义对齐分发脚本
+      # tools/git/lefthook/spec-check.sh：仓内无含 spec:<ID> 条款的 spec 文档
+      # = 非 spec 工作流仓，跳过；有则缺口/孤儿任一存在即红（spec_check.py
+      # rc 1），--ignore-orphans 可降级孤儿为警告（默认从严）。
+      - name: spec 条款↔测试反向核对矩阵
+        run: |
+          set -u
+          SPECS=""
+          while IFS= read -r f; do
+            if grep -qE 'spec:[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+' "$f" 2>/dev/null; then
+              SPECS="$SPECS --spec $f"
+            fi
+          done < <(git ls-files '*.md')
+          if [ -z "$SPECS" ]; then
+            echo "[spec-check] 无 spec 文档（含 spec:<ID> 条款），跳过"
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          python3 tools/spec_check.py $SPECS --tests .factory/tests
       - name: 工厂门（full 面零宿主专名 + 托管出口收口）
         run: |
           python3 tools/check_factory_portability.py
           python3 tools/check_hosting_exit.py
       - name: dispatch-watch 自测（NC19 系正/负控制）
         run: sh tools/test_dispatch_watch.sh
+
       # 门禁脚本自测：三套件只依赖 git+bash（mvn/npx 自家桩），macos runner 的
       # /bin/bash 即 3.2——正是脚本的目标兼容环境，故放 tests job 而非 ubuntu。
       - name: 门禁脚本自测（gates + lefthook）
@@ -39,3 +82,17 @@ jobs:
           bash tools/git/gates/gates-tests/test_mutation-gate.sh
           bash tools/git/lefthook/lefthook-tests/test_coverage.sh
           bash tools/git/lefthook/lefthook-tests/test_install.sh
+
+  # ruff 静态检查（E4/E7/E9/F，配置见根 ruff.toml）。独立 ubuntu runner：
+  # 纯静态、无 macOS 专有依赖；版本锁定保证检查集稳定。
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned ruff
+        run: pip install ruff==0.17.3
+      - name: ruff check
+        run: ruff check .

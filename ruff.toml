@@ -1,0 +1,10 @@
+target-version = "py312"
+line-length = 120
+exclude = [".git", ".venv", "__pycache__", ".ruff_cache", ".idea"]
+
+[lint]
+# E4/E7/E9/F：真实错误（语法、未定义名、未用导入/变量、重定义）——高价值、低误报。
+# E741/E702/E731 是历史代码的纯风格（歧义单字母名、分号多语句、lambda 赋值），
+# 基线忽略；新代码仍受其余 E/F 规则约束。
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E741", "E702", "E731"]
