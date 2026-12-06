@@ -8,6 +8,7 @@ testing-standards「退出码语义」：0=放行、1=击杀证据；其他退�
 一律无效运行，既不奖励击杀也不奖励放行。
 """
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -17,6 +18,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mutations"))
 
 import run as mut  # noqa: E402
+
+# 夹具 git 必须脱离仓库发现变量：从 hook 继承 GIT_DIR/GIT_INDEX_FILE 时
+# `git -C 夹具` 会被劫持到真实仓（与 run.py 的 _GIT_ENV 同口径，PR #36 审查）。
+_GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 def _defect(**kw) -> mut.Defect:
@@ -497,14 +502,15 @@ class TestPerimeterBlobWorktree:
                      ["-c", "user.email=t@t", "-c", "user.name=t",
                       "commit", "-qm", "init"]):
             subprocess.run(["git", "-C", str(tmp_path), *args],
-                           capture_output=True, check=True)
+                           capture_output=True, check=True, env=_GIT_ENV)
         return tmp_path
 
     @staticmethod
     def _blob(repo, args):
         import subprocess
         return subprocess.run(["git", "-C", str(repo), *args],
-                              capture_output=True, text=True, check=True).stdout.strip()
+                              capture_output=True, text=True, check=True,
+                              env=_GIT_ENV).stdout.strip()
 
     def test_binds_worktree_bytes_not_index(self, tmp_path, monkeypatch):
         repo = self._git_repo(tmp_path)
@@ -524,14 +530,25 @@ class TestPerimeterBlobWorktree:
         cfg = repo / ".factory" / "factory-local.json"
         import subprocess
         subprocess.run(["git", "-C", str(repo), "rm", "-q", "--cached",
-                        ".factory/factory-local.json"], capture_output=True, check=True)
+                        ".factory/factory-local.json"], capture_output=True,
+                       check=True, env=_GIT_ENV)
         monkeypatch.setattr(mut, "REPO_ROOT", repo)
         monkeypatch.setattr(mut, "LOCAL_CFG", cfg)
         assert mut.perimeter_blob() is None
 
-    def test_missing_file_returns_none(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mut, "REPO_ROOT", tmp_path)
-        monkeypatch.setattr(mut, "LOCAL_CFG", tmp_path / "absent.json")
+    def test_deleted_tracked_config_returns_none(self, tmp_path, monkeypatch):
+        """已跟踪但工作树文件被删 → None。
+
+        必须在真 git 仓里测：非仓 tmp_path 上 `ls-files` 直接失败，旧实现
+        （读 index blob）同样返回 None——测试通过但没测到路径（PR #36 审查）。
+        这里 ls-files 成功、hash-object 失败，读 index 的实现在此会拿到
+        已删文件的旧 blob，断言不等。
+        """
+        repo = self._git_repo(tmp_path)
+        cfg = repo / ".factory" / "factory-local.json"
+        cfg.unlink()
+        monkeypatch.setattr(mut, "REPO_ROOT", repo)
+        monkeypatch.setattr(mut, "LOCAL_CFG", cfg)
         assert mut.perimeter_blob() is None
 
 
@@ -557,7 +574,7 @@ class TestStampOnlyFullCoverage:
     def _run(self, monkeypatch, tmp_path, defects_path, extra_args):
         calls = {"stamp": 0}
 
-        def fake_stamp():
+        def fake_stamp(*_args):
             calls["stamp"] += 1
             return "fake-blob"
         monkeypatch.setattr(mut, "REPO_ROOT", tmp_path)
@@ -585,6 +602,39 @@ class TestStampOnlyFullCoverage:
         p = self._fixture(tmp_path)
         rc, n = self._run(monkeypatch, tmp_path, p, ["--only", "D-1,D-2"])
         assert rc == 0 and n == 1
+
+
+class TestEmptyDefectList:
+    """空缺陷列表 = 零门运行，不得以 0 退出或写戳（PR #36 审查）。"""
+
+    def test_empty_list_refuses_to_run(self, tmp_path, monkeypatch, capsys):
+        p = tmp_path / "defects.json"
+        p.write_text('{"defects": []}', encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", ["run.py", "--defects", str(p)])
+        assert mut.main() == 2
+        assert "缺陷列表为空" in capsys.readouterr().err
+
+
+class TestStampConfigSnapshot:
+    """跑中改 factory-local.json → 已加载的门命令与周界不同源，拒绝写戳
+    （PR #36 审查：stamp 记录的配置必须是门真跑过的那份）。"""
+
+    def test_changed_config_refuses_stamp(self, tmp_path, monkeypatch, capsys):
+        repo = TestPerimeterBlobWorktree._git_repo(tmp_path)
+        cfg = repo / ".factory" / "factory-local.json"
+        (repo / ".factory" / "mutations").mkdir()
+        monkeypatch.setattr(mut, "REPO_ROOT", repo)
+        monkeypatch.setattr(mut, "LOCAL_CFG", cfg)
+        monkeypatch.setattr(mut, "STAMP", repo / ".factory" / "mutations" / "stamp.json")
+        blob = mut.perimeter_blob()
+        cfg.write_text('{"final_gate_cmd": "false"}', encoding="utf-8")
+        assert mut.write_stamp("EVIDENCE-x.md", expected_blob=blob) is None
+        assert not mut.STAMP.exists()
+        assert "拒绝写戳" in capsys.readouterr().err
+        # 同源（无改动）则正常写戳
+        assert mut.write_stamp("EVIDENCE-x.md",
+                               expected_blob=mut.perimeter_blob()) is not None
+        assert mut.STAMP.exists()
 
 
 class TestSigtermRestoresInjection:

@@ -1,0 +1,3 @@
+# 让 cbm 收录 tools/ 与 docs/(覆盖内置 skip-list 的尝试)
+!tools/
+!docs/

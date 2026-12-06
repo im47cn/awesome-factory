@@ -8,7 +8,6 @@ monkeypatch，零网络零 git。
 """
 import json
 import sys
-import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
