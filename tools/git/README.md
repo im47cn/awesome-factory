@@ -5,7 +5,7 @@ scenario: 提交校验/生成 changelog/发版
 
 # Git 自动化工具
 
-对齐 [`steering/git-conventions.md`](../../steering/git-conventions.md) 的三类工程化能力，基于 [Conventional Commits](https://www.conventionalcommits.org/)：
+对齐 [`steering/git-conventions.md`](https://codeup.aliyun.com/610b3c9d86508f8da8b08436/awesome-rules/blob/main/steering/git-conventions.md)（规范真源在 **awesome-rules** 仓，本仓不含 steering/） 的三类工程化能力，基于 [Conventional Commits](https://www.conventionalcommits.org/)：
 
 | 工具 | 作用 | 技术方案 |
 |---|---|---|
@@ -129,7 +129,7 @@ npm run release       # 正式执行：bump 版本 + 更新 CHANGELOG.md + 打 t
 > 根或 `backend/` 有 `pyproject.toml` 的项目，coverage-full 在推送含 `.py` 变更、基线可解析且装了 `pytest`/`pytest-cov` 时才真跑 `pytest --cov`——因链串行，tests 与 coverage-full 不会并发（旧「并发注记」所述 TMPDIR glob 差集竞态在此模型下不存在，下游无需前缀隔离）。
 > awesome-factory 本仓无 `pyproject.toml`（`package.json` 亦未声明 vitest），coverage-full 恒休眠，不受影响。
 >
-> 修改规则时请**同步更新 `steering/git-conventions.md`**，保持规范文档为唯一事实源。
+> 修改规则时请**同步更新 awesome-rules 仓的 `steering/git-conventions.md`**，保持规范文档为唯一事实源。
 
 ## 适用场景
 
