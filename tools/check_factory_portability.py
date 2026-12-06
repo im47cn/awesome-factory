@@ -15,6 +15,9 @@
      布局注入只属于 tests/conftest.py；测试对兄弟源目录的注入在被测
      布局语义内，不在此门管辖。空白点号变体（`sys . path . insert`，
      合法 Python）同样命中。
+  P4 bash 3.2 兼容：full 面 .sh 禁 bash 4+ 语法（macOS /bin/bash 3.2
+     是链脚本运行时基线）。剥注释后匹配——历史两处 mapfile 命中都是
+     「bash 3.2 无 mapfile」解释性注释；`[[ =~ ]]` 在 3.2 合法，不禁。
 
 语义契约见 docs/design/factory-harness-design.md §11 与 ADR-009。
 退出码：0 = 干净；1 = 有命中；2 = 门自身错误（fail-closed）。
@@ -43,6 +46,35 @@ ENGINE_PATTERN = re.compile(r"\bomp[\s\\]+-p\b")
 ENGINE_ALLOWED = "factory-lib.sh"
 # P3 点号空白变体（`sys . path . insert` 是合法 Python）与 P2 同根因。
 PATH_HACK_PATTERN = re.compile(r"sys\s*\.\s*path\s*\.\s*insert\b")
+
+# P4 bash 3.2（macOS /bin/bash 3.2 是链脚本运行时基线）。只取高信号、在
+# 3.2 必然报错或语义不同的构造；`[[ =~ ]]`、`local -a`、`printf -v` 等 3.2
+# 合法项不入列。剥注释用 shell 词法：`#` 仅在被空白/行首前置时开注释
+# （`${x#y}`、`foo#bar` 不受影响）。
+BASH32_RULES = [
+    ("mapfile/readarray", re.compile(r"\b(?:mapfile|readarray)\b")),
+    ("关联数组 -A", re.compile(r"\b(?:declare|local|typeset)\s+-[A-Za-z]*A[A-Za-z]*\b")),
+    ("大小写转换 ${v,,}/${v^^}", re.compile(r"\$\{[^}]*?(?:,,|\^\^)")),
+    ("单字符大小写 ${v,}/${v^}", re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*[,\^]\}")),
+    ("&>> 双流追加", re.compile(r"&>>")),
+    (";;& case 续接", re.compile(r";;&")),
+    ("coproc", re.compile(r"\bcoproc\b")),
+    ("wait -n", re.compile(r"\bwait\s+-n\b")),
+    ("[[ -v 存在性测试", re.compile(r"\[\[\s+-v\s")),
+    ("shopt -s globstar", re.compile(r"shopt\s+-s\s+globstar")),
+]
+_SHELL_COMMENT = re.compile(r"(^|\s)#.*$")
+
+
+def bash32_hits(text: str) -> list[tuple[int, str]]:
+    """返回 (行号, 规则名) 列表；注释内的构造不算。纯函数，供单测直接植入。"""
+    out: list[tuple[int, str]] = []
+    for i, line in enumerate(text.splitlines(), 1):
+        code = _SHELL_COMMENT.sub("", line)
+        for label, pat in BASH32_RULES:
+            if pat.search(code):
+                out.append((i, label))
+    return out
 
 
 def _fail_closed(cond: bool, msg: str) -> None:
@@ -79,6 +111,10 @@ def scan(repo_root: Path) -> int:
         except Exception as exc:
             _fail_closed(False, f"{f} 不可读: {exc}")
         lines = text.splitlines()
+        if f.suffix == ".sh":
+            for ln, label in bash32_hits(text):
+                print(f"P4 bash3.2: {f.relative_to(repo_root)}:{ln}: {label}")
+                hits += 1
         for i, line in enumerate(lines, 1):
             if P1_PATTERN.search(line):
                 print(f"P1 宿主专名: {f.relative_to(repo_root)}:{i}: {line.strip()[:90]}")
@@ -93,9 +129,9 @@ def scan(repo_root: Path) -> int:
                 print(f"P2 引擎旁路: {f.relative_to(repo_root)}:{i}: {lines[i - 1].strip()[:90]}")
                 hits += 1
     if hits:
-        print(f"factory-portability: {hits} 命中（P1 专名 / P2 引擎旁路 / P3 平铺 hack）")
+        print(f"factory-portability: {hits} 命中（P1 专名 / P2 引擎旁路 / P3 平铺 hack / P4 bash3.2）")
         return 1
-    print(f"factory-portability: P1/P2/P3 干净（{len(files)} full 面 + {len(prompts)} prompts）")
+    print(f"factory-portability: P1/P2/P3/P4 干净（{len(files)} full 面 + {len(prompts)} prompts）")
     return 0
 
 

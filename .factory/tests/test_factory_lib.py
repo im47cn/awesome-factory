@@ -657,3 +657,39 @@ class TestLeaseFreshArgv:
     def test_missing_lock_path_returns_2(self, capsys):
         assert main(["factory_lib.py", "lease-fresh"]) == 2
         assert "缺锁文件路径参数" in capsys.readouterr().err
+
+
+class TestRepoVarsPrReviewSkills:
+    """repo_vars_text 的 pr_review_skills 可选面：factory-init golden 默认
+    产出 `[]`，旧实现把 `[]` 交给 _local_str_list（要求非空数组）→ 每个
+    工作节点拼 prompt 时立即 RuntimeError，整条链无法启动。锚定：`[]` 与
+    缺键都合法省略该行，非空注入，损坏值仍 fail-closed。"""
+
+    _BASE = {
+        "repo_identity": "acme/x",
+        "reading_scopes": ["README.md"],
+        "review_basis": "docs/adr/",
+        "final_gate_cmd": "make test",
+    }
+
+    def test_empty_list_omits_line(self, monkeypatch):
+        monkeypatch.setattr(factory_lib, "_LOCAL_CFG",
+                            {**self._BASE, "pr_review_skills": []})
+        assert "守卫技能" not in factory_lib.repo_vars_text()
+
+    def test_missing_key_omits_line(self, monkeypatch):
+        monkeypatch.setattr(factory_lib, "_LOCAL_CFG", dict(self._BASE))
+        assert "守卫技能" not in factory_lib.repo_vars_text()
+
+    def test_nonempty_list_injects(self, monkeypatch):
+        monkeypatch.setattr(factory_lib, "_LOCAL_CFG",
+                            {**self._BASE, "pr_review_skills": ["pr-review"]})
+        assert "- 守卫技能（PR 评审选配面）: pr-review" in factory_lib.repo_vars_text()
+
+    @pytest.mark.parametrize("bad_val", [[""], "", 0, {}])
+    def test_corrupt_value_fails_closed(self, monkeypatch, bad_val):
+        """非空/非空数组以外的损坏值不得静默降级为「无守卫技能」。"""
+        monkeypatch.setattr(factory_lib, "_LOCAL_CFG",
+                            {**self._BASE, "pr_review_skills": bad_val})
+        with pytest.raises(RuntimeError, match="pr_review_skills"):
+            factory_lib.repo_vars_text()
