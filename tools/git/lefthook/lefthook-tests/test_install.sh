@@ -195,7 +195,7 @@ PYEOF
 )
     [ -z "$DUP" ] && pass "T9 $r 无模板同名遮蔽" || fail "T9 $r 遮蔽: $DUP"
   else
-    echo "（跳过 T9 $r：本机无该仓检出）"
+    echo "（跳过 T9 ${r}：本机无该仓检出）"
   fi
 done
 
