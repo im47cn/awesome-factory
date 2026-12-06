@@ -804,7 +804,6 @@ class TestCodeupEndpointFallback:
 
     def test_urLError_retries_rdc(self, monkeypatch):
         ad = hosting.CodeupAdapter()
-        calls = []
 
         class _Err(Exception):
             pass
@@ -851,7 +850,8 @@ class TestCli:
         """PR #64 Sourcery：ad=current_adapter() 移入 try 后，未知
         FACTORY_HOSTING 经 CLI 主入口必须 rc=2（fail-closed），
         不再是裸 traceback + Python 通用 rc=1。"""
-        import subprocess, sys
+        import subprocess
+        import sys
         monkeypatch.setenv("FACTORY_HOSTING", "gitlab")
         r = subprocess.run(
             [sys.executable, str(hosting.__file__ or ".factory/hosting.py"), "auth"],
@@ -861,7 +861,6 @@ class TestCli:
     def test_req_malformed_json_fail_closed(self, monkeypatch):
         """PR #64 Sourcery：200 + 畸形体必须转 HostingError（exit 2 域），
         裸 JSONDecodeError 不逃出适配器边界。"""
-        import io
 
         class _BadResp:
             def read(self):

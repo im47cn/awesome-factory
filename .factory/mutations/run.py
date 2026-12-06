@@ -25,7 +25,8 @@
 - gate 串行执行，注入窗口内无并发读者。
 
 退出码: 0 = 全部按预期；1 = 有 FAIL；2 = 配置错误；3 = 还原失败（需人工介入）；
-        4 = 无 FAIL 但有 SKIP（覆盖不完整，不构成 auto-merge 依据）。
+        4 = 无 FAIL 但有 SKIP（覆盖不完整，不构成 auto-merge 依据）；
+        128+SIGTERM(=143) = 收到 SIGTERM，已尽力还原并杀门进程组后退出。
 """
 
 from __future__ import annotations
@@ -37,7 +38,6 @@ import shlex
 import signal
 import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,18 +120,29 @@ DOCSTRING_GATE = _docstring_gate_words()
 # 门超时预算（tests 门自身无超时参数，此处兜底）。tests 门实测基线
 # ~10s；600s ≈ 60 倍余量，超时即无效运行（judge 判 FAIL，不计击杀/放行）。
 GUARD_TIMEOUT = 300
+# 正在跑的门进程（SIGTERM 清理要连门及其孙进程一起杀，PR #36 审查）
+_active_gate: subprocess.Popen | None = None
 TESTS_TIMEOUT = 600
 
-def write_stamp(evidence: str | None = None) -> str | None:
+def write_stamp(evidence: str | None = None,
+                expected_blob: str | None = None) -> str | None:
     """全绿出口调用：当前周界 blob 写入 stamp（None = 无法绑定，不写）。
 
     evidence 指向人工证据留档名；缺省时取 mutations/ 目录最新
     EVIDENCE-*.md（下游 xx-web-tools 反哺：静态默认文件名会过期——
     写戳引用不存在的留档 = stamp 说谎）。无留档如实记「无留档文件」。
+
+    expected_blob：运行开始时（gate 命令已加载之后）的周界指纹。末尾与
+    当前字节不一致 = 跑中有人改了 factory-local.json（门跑的配置 ≠ 戳
+    记录的配置）→ 拒绝写戳（PR #36 审查）。None = 不校验（直接调用者）。
     """
     import datetime
     blob = perimeter_blob()
     if not blob:
+        return None
+    if expected_blob is not None and blob != expected_blob:
+        print("⚠ factory-local.json 在本次运行期间发生变化：已加载的 gate 命令"
+              "与当前周界不同源，拒绝写戳（请重跑一次全量）", file=sys.stderr)
         return None
     if evidence is None:
         ev_dir = STAMP.parent
@@ -199,7 +210,7 @@ def stamp_stale_banner() -> None:
     if recorded != perimeter_blob():
         print("⚠ 周界指纹漂移：evidence-stamp.json 记录的 perimeter_blob 与当前"
               " factory-local.json 不一致——上次证据已过期，本次全绿仅在本次"
-              "周界下有效；合并后 evidence-stamp.json 会随本次全绿刷新。")
+              "周界下有效；全量跑全绿才会刷新 evidence-stamp.json（--only 子集不刷新）。")
 
 
 @dataclass
@@ -270,7 +281,6 @@ def run_gate(gate: str, target: str) -> int | None:
         # 此处 DOCSTRING_GATE 必非 None。
         cmd = list(FINAL_GATE if gate == "tests" else DOCSTRING_GATE)
         timeout = TESTS_TIMEOUT
-    start = time.monotonic()
     # 安全审计落档（PR #33 Sourcery/opengrep dangerous-subprocess-use-audit）：
     # argv 列表形态、无 shell 解释（shell=False 显式）——不存在注入通道。
     # guard 分支参数为闭集（sys.executable + __file__ 推导的模块常量）；
@@ -283,6 +293,8 @@ def run_gate(gate: str, target: str) -> int | None:
         cmd, cwd=str(REPO_ROOT), shell=False,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, start_new_session=True)  # 新进程组：pgid == proc.pid
+    global _active_gate
+    _active_gate = proc  # SIGTERM 清理据此杀门进程组，防门在 runner 退出后继续跑
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -306,7 +318,8 @@ def run_gate(gate: str, target: str) -> int | None:
             proc.kill()
         print(f"    门超时（>{timeout}s）：已杀进程组，无效运行")
         return None
-    elapsed = time.monotonic() - start
+    finally:
+        _active_gate = None
     if tail := (out + err).strip().splitlines():
         print(f"    gate 输出末行: {tail[-1][:120]}")
     return proc.returncode
@@ -328,14 +341,19 @@ def judge(defect: Defect, rc: int | None) -> tuple[str, str]:
     return "FAIL", f"blocked={blocked}（rc={rc}）不符合预期 expect_block={defect.expect_block}"
 
 
-def apply_defect(target: Path, defect: Defect) -> str:
-    """注入缺陷，返回原文本；find 必须恰好出现一次，否则抛配置错误。"""
+def apply_defect(target: Path, defect: Defect,
+                 originals: dict[Path, str]) -> str:
+    """注入缺陷，返回原文本；find 必须恰好出现一次，否则抛配置错误。
+
+    originals 在**写入前**登记原文（SIGTERM 清理按它回滚）：先登记后写，
+    信号落在写入中途也能还原（PR #36 审查：写→登记之间曾是残留窗口）。
+    """
     original = target.read_bytes().decode("utf-8")
     count = original.count(defect.find)
     if count != 1:
         raise ValueError(f"锚点出现 {count} 次（要求恰好 1 次）: {defect.find!r}")
-    injected = original.replace(defect.find, defect.replace, 1)
-    target.write_text(injected, encoding="utf-8")
+    originals[target] = original
+    target.write_text(original.replace(defect.find, defect.replace, 1), encoding="utf-8")
     return original
 
 
@@ -346,8 +364,12 @@ def main() -> int:
     args = parser.parse_args()
 
     defects = load_defects(Path(args.defects))
+    if not defects:  # 零门运行不得以 0 退出或写戳（PR #36 审查：空列表冒充验证）
+        print("配置错误: 缺陷列表为空——没有任何门被验证", file=sys.stderr)
+        return 2
     stamp_stale_banner()
     all_count = len(defects)  # 过滤前计数：--only 子集不构成全量覆盖，不得写戳
+    cfg_blob_at_start = perimeter_blob()  # gate 命令已加载：跑中被改则拒绝写戳
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
         # 下游 xx-web-tools 反哺：未知 id 过滤结果为空仍以 0 退出写戳
@@ -364,17 +386,27 @@ def main() -> int:
 
     def _restore_on_sigterm(signum, _frame) -> None:
         """SIGTERM 默认直杀不进 finally → 注入字节残留工作树（2026-12-06
-        下游实测 B-106 残留，人工还原才恢复）。先尽力还原已知
-        注入再退出；与循环内 finally 双写同字节，幂等无副作用。
-        残余窗口：信号落在 apply_defect 写入与登记 originals 之间时本
-        handler 看不到该文件——与 SIGKILL 同级已知限制，跑后核对工作树
-        仍是必要步骤。还原校验段（residual FATAL 检查）被跳过，退出码
-        128+signum 明示非正常结束。"""
-        for path, original in originals.items():
+        下游实测 B-106 残留，人工还原才恢复）。清理顺序：先杀门进程组
+        （否则门及其孙进程在 runner 退出后继续跑，与还原后的字节抢读），
+        再逐文件还原、复读校验，失败/残留逐个报出（PR #36 审查）。与循环
+        内 finally 双写同字节，幂等无副作用。无解边界：SIGKILL 不可捕获；
+        apply_defect 现已**先登记后写**，写入中途的信号同样可还原。
+        退出码 128+signum 明示非正常结束。"""
+        if _active_gate is not None and _active_gate.poll() is None:
+            try:
+                os.killpg(_active_gate.pid, signal.SIGKILL)  # pgid == pid（start_new_session）
+            except (ProcessLookupError, PermissionError):
+                pass  # 已退出 / 仅剩僵尸（同 run_gate 超时分支口径）
+        failed: list[str] = []
+        for path, original in list(originals.items()):
             try:
                 path.write_text(original, encoding="utf-8")
-            except OSError:
-                pass  # 尽力还原：单文件失败不拦其余文件
+                if path.read_text(encoding="utf-8") != original:
+                    failed.append(str(path))
+            except OSError as exc:
+                failed.append(f"{path}（{exc}）")
+        if failed:
+            print(f"\nSIGTERM 还原失败/残留，请人工核对: {failed}", file=sys.stderr)
         sys.exit(128 + signum)
 
     signal.signal(signal.SIGTERM, _restore_on_sigterm)
@@ -407,8 +439,7 @@ def main() -> int:
 
         original: str | None = None
         try:
-            original = apply_defect(target, d)
-            originals[target] = original
+            original = apply_defect(target, d, originals)
             rc = run_gate(d.gate, d.target)
             verdict, detail = judge(d, rc)
             outcomes.append(Outcome(d, verdict, detail))
@@ -418,7 +449,15 @@ def main() -> int:
             print(f"    FAIL-config: {exc}")
         finally:
             if original is not None:
-                target.write_text(original, encoding="utf-8")
+                try:
+                    target.write_text(original, encoding="utf-8")
+                    restored = target.read_text(encoding="utf-8") == original
+                except OSError as exc:
+                    print(f"    还原失败: {exc}", file=sys.stderr)
+                    restored = False
+                if restored:
+                    # 已还原即撤登记：不留旧快照，防 SIGTERM 覆盖后续人工编辑
+                    originals.pop(target, None)
 
     if residual := [
         str(target.relative_to(REPO_ROOT))
@@ -464,7 +503,7 @@ def main() -> int:
     # 2026-09-01 那次过期证据的成因（下游实证）。
     if len(defects) < all_count:
         print("  --only 子集：不刷新 evidence-stamp（子集非全量覆盖）")
-    elif blob := write_stamp():
+    elif blob := write_stamp(cfg_blob_at_start):
         print(f"  周界指纹已绑定: {blob[:12]}（evidence-stamp.json）")
     return 0
 

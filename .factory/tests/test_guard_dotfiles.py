@@ -3,7 +3,6 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import pathlib
-import sys
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 _loader = SourceFileLoader("guard", str(HERE / "guard.py"))

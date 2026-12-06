@@ -263,8 +263,7 @@ def test_superseded_file_cover_by_later_recorded():
 
 def test_superseded_ignores_older_recorded():
     """更早的已反哺提交不可能携带更晚 pending 的内容（演化方向）。"""
-    commits, env = _sup_env()
-    ledger = {env["p"]: None}  # 占位不可用——直接构造仅含 r3 的账本
+    commits, _env = _sup_env()
     smap = feedback.superseded_map(commits, {"3" * 40})
     assert smap == {}  # r3 更早；r2 未入账 → p 无有效 superseder
 

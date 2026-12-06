@@ -262,7 +262,6 @@ def classify_task(files: list[str]) -> str:
 
     md = [f for f in files if f.endswith((".md", ".mdx"))]
     code = [f for f in files if not f.endswith((".md", ".mdx"))]
-    tests = [f for f in code if _is_test(f)]
     src = [f for f in code if not _is_test(f)]
     if not code:
         return "doc"

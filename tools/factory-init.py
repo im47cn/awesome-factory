@@ -550,8 +550,8 @@ def finish_init(repo: Path, name: str, scope: str, entries: list[str],
     print("  - .factory/factory-local.json：review_basis（TODO）、reject_guidance、"
           f"final_gate_cmd（{gate_note}）")
     print("  - mutations/defects.json：按目标仓测试面扩充 B-1xx 行为破坏缺陷后重证")
-    print(f"  - 落库建议: git add MISSION.md .factory && git commit "
-          f"-m 'chore(factory): 工厂接入（factory-init S0）'")
+    print("  - 落库建议: git add MISSION.md .factory && git commit "
+          "-m 'chore(factory): 工厂接入（factory-init S0）'")
     return 0
 
 
