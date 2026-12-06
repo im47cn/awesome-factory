@@ -14,3 +14,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .coverage
+
+# 本机杂物（macOS Finder 元数据 / IDE 目录）
+.DS_Store
+.idea/
