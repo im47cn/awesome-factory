@@ -388,8 +388,13 @@ if [ "$HAS_JAVA" = 1 ]; then
               # shellcheck disable=SC2086  # pom_chain 每行一个路径, 有意分词
               while IFS= read -r g; do
                 [ -n "$g" ] && [ -z "$hit_excl" ] || continue
+                # pom 书写口径归一: JaCoCo 惯例常带 .class 后缀/前导 / 或 **/ 前缀, 而匹配
+                # 口径是无后缀声明类名(demo/Bar)——归一后两种形态都试; 中段 ** 等异形模式
+                # 不强行展开, 落回 fail-closed(拦收集缺口)
                 # shellcheck disable=SC2053  # 右侧 glob 有意不引号: 按模式匹配
-                [[ $cls == $g ]] && hit_excl=$g
+                n=${g%.class}; n=${n#/}
+                # shellcheck disable=SC2053  # 同上: 归一变体仍按模式匹配
+                { [[ $cls == $n ]] || [[ $cls == ${n#\*\*/} ]] || [[ $cls == ${n#\*/} ]]; } && hit_excl=$g
               done < <(jacoco_excludes $pom_paths)
               if [ -n "$hit_excl" ]; then
                 excluded_n=$((excluded_n + 1))

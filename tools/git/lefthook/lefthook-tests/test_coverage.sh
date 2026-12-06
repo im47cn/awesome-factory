@@ -112,5 +112,32 @@ unset BUDGET_LINE_MISSED BUDGET_BRANCH_MISSED
 printf 'BUDGET_LINE_MISSED=200\nBUDGET_BRANCH_MISSED=300\n' > "$T/.lefthook/coverage-budget.env"
 expect "T6 预算吃满 200/300: 棘轮上限" 0 '✓'
 
+# ── pom <exclude> 归一化（2026-12-06: 排除类被误拦为收集缺口）──────────────
+# 场景: 变更集含桩报告外的新类 Bar（jacoco.xml 只含 Foo → sf_rc=4 → exclude 匹配路径）
+echo 'package demo; public class Bar {}' > "$T/src/main/java/demo/Bar.java"
+git -C "$T" add -A
+git -C "$T" -c commit.gpgsign=false commit -qm ahead2
+pom_with_exclude() { # $1=exclude 模式（pom.xml 工作树版即可, 分类器只看 java diff）
+  printf '%s\n' '<project><build><plugins><plugin>' \
+    '  <artifactId>jacoco-maven-plugin</artifactId><version>0.8.11</version>' \
+    '  <configuration><excludes>' \
+    "    <exclude>$1</exclude>" \
+    '  </excludes></configuration>' \
+    '</plugin></plugins></build></project>' > "$T/pom.xml"
+}
+
+# T7: JaCoCo 惯例书写 **/demo/Bar.class（带 .class 后缀）→ 归一化后放行
+#     （修复前 cls=demo/Bar 与模式永不匹配 → 误拦「收集缺口」rc=1）
+pom_with_exclude '**/demo/Bar.class'
+expect "T7 pom exclude 带 .class 后缀: 归一化后放行" 0 ''
+
+# T8: 无后缀书写 **/demo/Bar → 直接匹配（回归守护, 修复前后都须绿）
+pom_with_exclude '**/demo/Bar'
+expect "T8 pom exclude 无后缀: 直接匹配" 0 ''
+
+# T9: 排除的是别的类（Wrong.class）→ Bar 仍按收集缺口拦截（fail-closed 语义不放宽）
+pom_with_exclude '**/demo/Wrong.class'
+expect "T9 pom exclude 别的类: Bar 仍拦收集缺口" 1 '收集缺口'
+
 echo "PASS=$PASS FAIL=$FAIL"
 exit $FAIL
