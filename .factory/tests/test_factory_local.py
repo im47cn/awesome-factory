@@ -156,8 +156,8 @@ class TestStampRoundtrip:
         mut.stamp_stale_banner()
         assert capsys.readouterr().out == ""
 
-        # ③ 改周界配置并入库（stamp 绑定 index blob——工作树未提交编辑
-        #    不构成周界事实，不宣告）→ 启动宣告过期
+        # ③ 改周界配置并入库 → 启动宣告过期（2026-12-06 反哺后已跟踪文件
+        #    按工作树字节绑定；此处 add+commit 使两口径一致，宣告必然触发）
         cfg.write_text('{"perimeter": ["a/", "b/"]}', encoding="utf-8")
         self._git(repo, "add", "-A")
         self._git(repo, "commit", "-qm", "perimeter change")
@@ -172,7 +172,8 @@ class TestStampRoundtrip:
 
     def test_untracked_config_still_binds_via_write(self, tmp_path, monkeypatch):
         """git add 后 blob 才可取；未跟踪时 perimeter_blob=None（不写不宣告）。
-        git ls-files -s 只看 index——设计上 stamp 绑定的是已入库的周界。"""
+        2026-12-06 反哺后已跟踪文件按工作树字节绑定（hash-object）——
+        门执行读工作树，证据绑定被测周界；未跟踪（不持久）仍不绑定。"""
         repo = tmp_path / "repo2"
         repo.mkdir()
         self._git(repo, "init", "-q")

@@ -168,13 +168,24 @@ STAMP = REPO_ROOT / ".factory" / "mutations" / "evidence-stamp.json"
 
 
 def perimeter_blob() -> str | None:
-    """factory-local.json 的 git blob hash（未跟踪/异常 → None = 无法绑定）。"""
+    """factory-local.json **工作树字节**的 git blob hash（未跟踪/读不到 → None = 无法绑定）。
+
+    已跟踪文件按工作树字节绑定（hash-object）：门执行读工作树，证据必须
+    绑定被测周界——旧实现 `git ls-files -s` 读 index，未暂存的周界改动
+    会让 stamp 绑到旧 blob，戳指向的周界与实际不符（2026-12-06
+    下游实测 index 3a76a4a8 vs 工作树 350aed54）。
+    未跟踪 → None 保持既有契约：周界未入库（不持久）则不绑定。
+    """
     try:
         rel = LOCAL_CFG.relative_to(REPO_ROOT)
-        out = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "ls-files", "-s", "--", str(rel)],
-            capture_output=True, text=True, check=True, env=_GIT_ENV).stdout.split()
-        return out[1] if len(out) >= 2 else None
+        tracked = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "--error-unmatch", "--", str(rel)],
+            capture_output=True, env=_GIT_ENV)
+        if tracked.returncode != 0:
+            return None
+        return subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "hash-object", "--", str(rel)],
+            capture_output=True, text=True, check=True, env=_GIT_ENV).stdout.strip() or None
     except Exception:
         return None
 
@@ -336,6 +347,7 @@ def main() -> int:
 
     defects = load_defects(Path(args.defects))
     stamp_stale_banner()
+    all_count = len(defects)  # 过滤前计数：--only 子集不构成全量覆盖，不得写戳
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
         # 下游 xx-web-tools 反哺：未知 id 过滤结果为空仍以 0 退出写戳
@@ -349,6 +361,23 @@ def main() -> int:
 
     outcomes: list[Outcome] = []
     originals: dict[Path, str] = {}
+
+    def _restore_on_sigterm(signum, _frame) -> None:
+        """SIGTERM 默认直杀不进 finally → 注入字节残留工作树（2026-12-06
+        下游实测 B-106 残留，人工还原才恢复）。先尽力还原已知
+        注入再退出；与循环内 finally 双写同字节，幂等无副作用。
+        残余窗口：信号落在 apply_defect 写入与登记 originals 之间时本
+        handler 看不到该文件——与 SIGKILL 同级已知限制，跑后核对工作树
+        仍是必要步骤。还原校验段（residual FATAL 检查）被跳过，退出码
+        128+signum 明示非正常结束。"""
+        for path, original in originals.items():
+            try:
+                path.write_text(original, encoding="utf-8")
+            except OSError:
+                pass  # 尽力还原：单文件失败不拦其余文件
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _restore_on_sigterm)
 
     for d in defects:
         print(f"[{d.id}] {d.description}（gate={d.gate}）")
@@ -431,7 +460,11 @@ def main() -> int:
         print(f"  结论: 覆盖不完整（SKIP: {ids}），本次通过不构成 auto-merge 依据（铁律 5）")
         return 4
     print("  结论: 门灵敏度冒烟通过（auto-merge 的必要非充分条件）")
-    if blob := write_stamp():
+    # 仅全量覆盖写戳：--only 子集全绿同样刷新 stamp = 子集冒充全量，正是
+    # 2026-09-01 那次过期证据的成因（下游实证）。
+    if len(defects) < all_count:
+        print("  --only 子集：不刷新 evidence-stamp（子集非全量覆盖）")
+    elif blob := write_stamp():
         print(f"  周界指纹已绑定: {blob[:12]}（evidence-stamp.json）")
     return 0
 
