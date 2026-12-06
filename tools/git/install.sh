@@ -22,7 +22,8 @@ for arg in "$@"; do
     -h|--help)
       echo "用法: bash install.sh [--update | --check] [目标项目根目录]"
       echo "  首次安装：交互式确认覆盖已存在文件"
-      echo "  --update：刷新本仓库最新配置到目标项目，不碰非本工具的 hook"
+      echo "  --update：刷新本仓库最新配置到目标项目，不碰非本工具的 hook；"
+      echo "           覆盖 lefthook.yml 前自动把仓自有 hook 命令迁入 .lefthook/lefthook-local.yml（不再丢失）"
       echo "  --check：巡检目标项目分发件缺失/漂移，非交互零副作用，差异 exit 1 可挂 CI"
       echo "  --update 与 --check 同给时，后出现者优先"
       exit 0;;
@@ -74,6 +75,13 @@ if [ "$MODE" = "check" ]; then
       drift=$((drift + 1))
     fi
   done
+  # local 文件与上游模板同名冲突提示（extends 极性 job 同名 local 胜 → 遮蔽上游更新；
+  # 信息项，不改巡检结论/退出码；python3 缺席则静默跳过，维持 --check 零依赖承诺）
+  if [ -f "$TARGET/.lefthook/lefthook-local.yml" ] && command -v python3 >/dev/null 2>&1; then
+    python3 "$SCRIPT_DIR/migrate_lefthook_local.py" --audit \
+      --template "$SCRIPT_DIR/lefthook.yml" \
+      --local "$TARGET/.lefthook/lefthook-local.yml" || true
+  fi
   if [ "$missing" -eq 0 ] && [ "$drift" -eq 0 ]; then
     echo "✔ ${#DIST[@]}/${#DIST[@]} 分发件一致，无缺失无漂移"
     exit 0
@@ -87,8 +95,9 @@ command -v node >/dev/null 2>&1 || { echo "✘ 未检测到 node，请先安装 
 command -v npm  >/dev/null 2>&1 || { echo "✘ 未检测到 npm"; exit 1; }
 echo "✔ node $(node -v)"
 
-# update 会用上游模板覆盖 lefthook.yml（copy_one 无条件 cp），抹掉 gates-install 注入的
-# mutation-gate/comment-gate/comment-sync jobs；先记曾装状态，§4 后重跑 gates-install 恢复
+# update 会用上游模板覆盖 lefthook.yml（copy_one 无条件 cp）：仓自有 jobs 由 migrate_lefthook_local.py
+# 在覆盖前迁入 .lefthook/lefthook-local.yml（模板 extends 该文件，迁移件继续生效）；
+# gates-install 注入的 mutation-gate/comment-gate/comment-sync 不迁移，先记曾装状态，§4 后重跑 gates-install 恢复
 GATES_WAS_INSTALLED=0
 if [ "$MODE" = "update" ] && [ -f "$TARGET/lefthook.yml" ] \
    && grep -Eq '^[[:space:]]+(mutation-gate|comment-gate|comment-sync):' "$TARGET/lefthook.yml"; then
@@ -101,6 +110,14 @@ copy_one() { # $1=源文件名(相对 SCRIPT_DIR) $2=目标路径
   if [ "$MODE" = "install" ] && [ -f "$2" ]; then
     read -rp "⚠ $2 已存在，覆盖？[y/N] " ans || true
     [ "${ans:-N}" = "y" ] || { echo "  跳过 $2"; return; }
+  fi
+  # lefthook.yml 覆盖前迁移仓自有 jobs → .lefthook/lefthook-local.yml（2026-12-06 再注入修复）；
+  # 迁移失败（结构守卫/自校验）则中止覆盖，原文件未动
+  if [ "$2" = "$TARGET/lefthook.yml" ] && [ -f "$2" ]; then
+    python3 "$SCRIPT_DIR/migrate_lefthook_local.py" \
+      --template "$SCRIPT_DIR/lefthook.yml" --old "$2" \
+      --local "$TARGET/.lefthook/lefthook-local.yml" \
+      || { echo "✘ lefthook.yml 仓自有命令迁移失败，中止覆盖（原文件未动；请按 ↑ 报告手工处理）"; exit 1; }
   fi
   cp "$SCRIPT_DIR/$1" "$2"
 }
@@ -200,7 +217,7 @@ fi
 if [ "$GATES_WAS_INSTALLED" = "1" ]; then
   if [ -f "$SCRIPT_DIR/gates/gates-install.sh" ]; then
     bash "$SCRIPT_DIR/gates/gates-install.sh" --repo "$TARGET" \
-      || echo "⚠ gates 注入恢复失败（手动: bash $SCRIPT_DIR/gates/gates-install.sh --repo $TARGET）"
+      || echo "⚠ gates 注入恢复失败（手动: bash $SCRIPT_DIR/gates/gates-install.sh --repo ${TARGET}）"
   else
     echo "⚠ 检测到 gates 注入 jobs 但 gates-install.sh 缺席, 跳过恢复（请手动跑 gates-install）"
   fi

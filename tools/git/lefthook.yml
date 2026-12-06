@@ -2,6 +2,11 @@
 # 规范事实源：awesome-factory 仓库 steering/git-conventions.md + 覆盖率红线「变更行 java ≥98% / python・ts ≥90%，java 全量行/分支 ≥98%」
 # 团队成员激活：npm i -g lefthook && lefthook install（或跑一次 install.sh）
 # 占位符 {staged_files}/{push_files} 是触发条件：有对应文件变更才执行（lefthook 2.x 无占位符恒 skip）
+# 仓自有 hook 命令统一写 .lefthook/lefthook-local.yml（--update 不覆盖该文件，经下面 extends 深合并生效；
+# 极性：job 同名 local 胜→勿在 local 重定义模板 job 名；hook 级标量主文件胜）。
+# 本文件只承载上游模板命令，install.sh --update 可安全整文件覆盖（2026-12-06 再注入机制修复）
+extends:
+  - .lefthook/lefthook-local.yml
 commit-msg:
   commands:
     commitmsg:

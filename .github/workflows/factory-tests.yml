@@ -32,9 +32,10 @@ jobs:
           python3 tools/check_hosting_exit.py
       - name: dispatch-watch 自测（NC19 系正/负控制）
         run: sh tools/test_dispatch_watch.sh
-      # 门禁脚本自测：两套件只依赖 git+bash（mvn/npx 自家桩），macos runner 的
+      # 门禁脚本自测：三套件只依赖 git+bash（mvn/npx 自家桩），macos runner 的
       # /bin/bash 即 3.2——正是脚本的目标兼容环境，故放 tests job 而非 ubuntu。
       - name: 门禁脚本自测（gates + lefthook）
         run: |
           bash tools/git/gates/gates-tests/test_mutation-gate.sh
           bash tools/git/lefthook/lefthook-tests/test_coverage.sh
+          bash tools/git/lefthook/lefthook-tests/test_install.sh

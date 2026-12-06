@@ -45,8 +45,11 @@ bash /path/to/awesome-factory/tools/git/install.sh --update /path/to/业务项�
 `--update` 与首次安装的区别：
 
 - 配置文件（`commitlint.config.cjs` / `.versionrc.cjs` / `lefthook.yml` / `.lefthook/*.sh` + `.lefthook/spec_check.py`）与 commit 模板：**无条件覆盖**（首次安装遇已存在会询问）；旧版 `.js` 分发名与上游 `.cjs` 字节一致时自动删除迁移，被业务改写则保留点名（issue #131）
+- **仓自有命令再注入**（2026-12-06 起）：覆盖 `lefthook.yml` 前，模板外仓自有 job（如 eslint / stylelint / typecheck / sca-gate 等）自动迁入 `.lefthook/lefthook-local.yml`（逐条点名，文件入库共享给全团队）；与上游模板同名但内容不同的 job **不迁移**（`extends` 同名合并以 local 文件胜出，迁入会永久遮蔽上游演进），只大声告警。mutation-gate / comment-gate / comment-sync 三件由 gates 注入面维护，不参与迁移（覆盖后自动重注入）
 - hook：自动清理本工具旧版直写的 `commit-msg` 后重跑 `lefthook install`；非本工具、非 lefthook 生成的 hook **一律跳过**，`core.hooksPath` 被 husky 等接管时同样跳过，避免破坏既有方案
 - 全局工具、`package.json` scripts：与首次相同（检测补装 / 幂等注入）
+
+> **`.lefthook/lefthook-local.yml` 约定**：业务仓自有 lefthook 命令的唯一去处。`--update` 不覆盖此文件；模板 `lefthook.yml` 顶部 `extends` 它（缺失时无害，不建文件）。**勿在 local 文件重定义模板同名 job**——同名合并 local 胜出，会静默遮蔽上游更新；需要改上游 job 行为时回流 awesome-factory。
 
 ### 巡检已装项目漂移（--check）
 
