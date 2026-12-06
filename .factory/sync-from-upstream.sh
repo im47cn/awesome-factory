@@ -13,7 +13,9 @@
 #   upstream-path  上游仓路径（工作树或 bare 仓均可——经 git show 读取）
 #   --check        只报告漂移；full 文件有漂移 exit 1（可挂 CI/gauntlet）
 #   --apply        full 覆盖 + local diff 摘要；写 upstream-lock.json 锚点
-#   --anchor <ref> 用指定上游 ref（默认：upstream-lock.json 锚点 → main）
+#   --anchor <ref> 用指定上游 ref（默认：upstream-lock.json 锚点 → 上游默认分支）
+#                  漂移恒定相对该安装点（区分「本地热修」与「落后上游」）；
+#                  --check 另报安装点落后上游几个 .factory 提交，追平传 --anchor <默认分支>
 #   --repo <path>  目标仓（默认：当前目录所属仓）——中心仓巡检以此驱动
 #                  下游追平，始终执行中心版脚本，免疫下游副本滞后
 #   --commit       仅与 --apply 组合：追平产物+锚点+blame-ignore 以单提交
@@ -99,12 +101,26 @@ p = pathlib.Path(sys.argv[1])
 try: print(json.loads(p.read_text())["anchor"])
 except Exception: pass' "$LOCKFILE" 2>/dev/null || true)"
 fi
+# 无锚点时的兜底 = 上游仓的默认分支（不猜 main：#133 同源，master 型上游
+# 会落错基线；bare 仓同样可解析）
+UP_HEAD_REF="$(git -C "$UP" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+UP_HEAD_REF="${UP_HEAD_REF:-main}"
 [ -n "$ANCHOR" ] && git -C "$UP" rev-parse --verify -q "$ANCHOR^{commit}" >/dev/null \
-  || ANCHOR="main"
+  || ANCHOR="$UP_HEAD_REF"
 git -C "$UP" rev-parse --verify -q "$ANCHOR^{commit}" >/dev/null \
   || { echo "上游锚点不可解析: $ANCHOR" >&2; exit 2; }
 HEAD_SHA="$(git -C "$UP" rev-parse "$ANCHOR^{commit}")"
 echo "上游: ${UP} @ ${ANCHOR} (${HEAD_SHA:0:9})"
+
+# 安装点落后上游（finding 2026-12-06）：漂移判定相对「本仓安装点」，该
+# 比较答不了「安装点本身多久没动」——上游前进而本地与旧锚点一致时，
+# 下面的「干净」只是「无本地热修」，不是「已追平」。此数单独报，不改
+# 漂移语义（lock 相对比较才能区分热修与落后）。
+UP_HEAD_SHA="$(git -C "$UP" rev-parse "$UP_HEAD_REF^{commit}" 2>/dev/null || true)"
+BEHIND_N=0
+if [ -n "$UP_HEAD_SHA" ] && [ "$UP_HEAD_SHA" != "$HEAD_SHA" ]; then
+  BEHIND_N="$(git -C "$UP" rev-list --count "${HEAD_SHA}..${UP_HEAD_SHA}" -- .factory 2>/dev/null || echo 0)"
+fi
 
 # 分发清单——从**上游**对象库读（下游本地副本可能滞后甚至缺失；
 # 清单是上游主权，锚点即版本）。无清单=上游版本旧，全部按 local。
@@ -297,7 +313,11 @@ fi
 
 # --check 收尾
 if [ "$DRIFT" = 0 ]; then
-  echo "full 面干净（local 面 ${LOCAL_DIFF} 项人工漂移不计失败）"
+  echo "full 面与本仓安装点 ${HEAD_SHA:0:9} 一致（local 面 ${LOCAL_DIFF} 项人工漂移不计失败）"
+  if [ "$BEHIND_N" -gt 0 ] 2>/dev/null; then
+    echo "⚠ 安装点落后上游 ${UP_HEAD_REF}（${UP_HEAD_SHA:0:9}）：.factory 面上游多 ${BEHIND_N} 个提交——" \
+         "「一致」仅指无本地热修；追平用 --anchor ${UP_HEAD_REF}" >&2
+  fi
 else
   echo "full 面有漂移：追平（--apply）或反哺（feedback-upstream.sh）二选一" >&2
   exit 1

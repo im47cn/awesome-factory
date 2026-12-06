@@ -383,7 +383,7 @@ L4 无关）：
 
 - **M1 ✅** 三态清单 + sync 脚本 + 锚点（本节）。
 - **M2** dispatch 轮末自动 `--check`：full 漂移走确定性 PR 流
-  （apply → gauntlet → factory/sync-<锚点> 分支 → needs-review 人工
+  （apply → 本仓同步门 final_gate_cmd → factory/sync-<锚点> 分支 → needs-review 人工
   合并；**不走 fix-issue 链**——guard PERIMETER 含 .factory/，链按
   设计拦工具链自变更）；local 漂移落 needs-human issue；apply 后
   当轮即止（自我指涉护栏）。

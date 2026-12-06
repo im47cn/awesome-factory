@@ -98,7 +98,7 @@ class TestSyncRcContract:
         _, dn, calls = synced
         proc = self._run(dn)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert "full 面干净，无动作" in proc.stdout
+        assert "full 面与上游 main 一致，无动作" in proc.stdout
         lines = calls.read_text().splitlines()
         assert lines, "凭据探测须真实发生"
         assert all("auth" in line for line in lines), f"干净基态不得触发远端命令: {lines}"
@@ -115,9 +115,10 @@ class TestSyncRcContract:
             f"致命 rc 须原样上抛（实得 rc={proc.returncode}）\n"
             f"stdout: {proc.stdout}\nstderr: {proc.stderr}")
         assert "上游仓不可用" in proc.stderr, "sync 的诊断须原样透传"
-        assert "full 面干净" not in proc.stdout
+        assert "full 面与上游" not in proc.stdout
         assert "仅 local 面漂移" not in proc.stdout
-        lines = calls.read_text().splitlines()
+        # 上游不可用先于凭据探测判死（2026-12-06 锚点解析上移）：calls 可为空
+        lines = calls.read_text().splitlines() if calls.exists() else []
         assert all("auth" in line for line in lines), f"rc=2 不得触发 issue/PR 流: {lines}"
 
     def test_base_branch_fail_closed_without_origin_head(self, synced):
@@ -202,3 +203,84 @@ class TestDispatchRootRepoSkip:
         cfg = self._mk(tmp_path, {"anchor": "x"})
         assert self.factory_lib._upstream_sync_check(cfg) == 0
         assert (cfg.factory / "invoked-marker").exists(), "env 声明上游的 fork 必须跑 check 脚本"
+
+
+def _run_check(dn: Path, *args: str, extra_env: dict | None = None):
+    """同 TestSyncRcContract._run：注入基线 env（夹具仓无 origin/HEAD）。"""
+    env = git_env({"FACTORY_BASE_BRANCH": "main"})
+    env.update(extra_env or {})
+    return subprocess.run(
+        ["bash", str(dn / ".factory/upstream-sync-check.sh"), *args],
+        cwd=dn, env=env, capture_output=True, text=True,
+    )
+
+
+def _commits(dn: Path) -> int:
+    return int(subprocess.run(
+        ["git", "-C", str(dn), "rev-list", "--count", "HEAD"],
+        env=git_env(), check=True, capture_output=True, text=True).stdout.strip())
+
+
+def _advance_upstream(up: Path) -> None:
+    (up / ".factory/tools/x.sh").write_text(
+        "#!/usr/bin/env bash\nfalse\n", encoding="utf-8")
+    _git(up, "add", "-A")
+    _git(up, "commit", "-qm", "up advance")
+
+
+class TestSyncGateDataPlane:
+    """apply 档同步门 = 本仓 factory-local.json final_gate_cmd（finding 2026-12-06）。
+
+    旧实现硬编码 tools/gauntlet.sh：该脚本 2026-09-29 迁往 awesome-rules，
+    上游与下游皆无此文件 → apply 档结构性 rc=127，M2 自动追平链恒死。
+    契约：门由数据面声明；缺失 fail-closed 且不 apply；红门回退本次 apply
+    且不 push（否则脏工作树让下一轮再判漂移，循环空转、PR 永不开出）。
+    """
+
+    @staticmethod
+    def _set_gate(dn: Path, cmd: str) -> None:
+        p = dn / ".factory/factory-local.json"
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        cfg["final_gate_cmd"] = cmd
+        p.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    def test_red_gate_rolls_back_and_does_not_push(self, synced):
+        up, dn, _ = synced
+        _advance_upstream(up)
+        (dn / ".factory/gate_probe.py").write_text(
+            "import pathlib, sys\n"
+            "pathlib.Path('gate-ran').write_text('1')\n"
+            "sys.exit(1)\n", encoding="utf-8")
+        self._set_gate(dn, "python3 .factory/gate_probe.py")
+        # 提交配置与探针：脏树会被 apply 前置守卫拒掉，测不到门
+        _git(dn, "add", "-A")
+        _git(dn, "commit", "-qm", "gate probe")
+        before = (dn / ".factory/tools/x.sh").read_text(encoding="utf-8")
+        head = _commits(dn)
+
+        proc = _run_check(dn)
+
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert (dn / "gate-ran").exists(), "同步门必须真被执行（不是被跳过）"
+        assert "同步门红" in proc.stderr
+        assert (dn / ".factory/tools/x.sh").read_text(encoding="utf-8") == before, \
+            "红门须回退本次 apply（否则脏树让下一轮重复 apply）"
+        assert _commits(dn) == head, "红门不得落提交"
+
+    def test_missing_gate_key_fails_closed_before_apply(self, synced):
+        up, dn, _ = synced
+        _advance_upstream(up)
+        p = dn / ".factory/factory-local.json"
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        cfg.pop("final_gate_cmd")
+        p.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        _git(dn, "add", "-A")
+        _git(dn, "commit", "-qm", "drop gate key")
+        before = (dn / ".factory/tools/x.sh").read_text(encoding="utf-8")
+
+        proc = _run_check(dn)
+
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "final_gate_cmd" in proc.stderr
+        assert (dn / ".factory/tools/x.sh").read_text(encoding="utf-8") == before, \
+            "门不可解析时不得先 apply（半同步工作树）"
