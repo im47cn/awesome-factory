@@ -57,9 +57,16 @@ echo "▸ 目标项目: ${TARGET}（模式: ${MODE}）"
 if [ "$MODE" = "check" ]; then
   missing=0
   drift=0
+  srcmissing=0
   for pair in "${DIST[@]}"; do
     src="${pair%%:*}"
     dst="${pair#*:}"
+    if [ ! -f "$SCRIPT_DIR/$src" ]; then
+      # 源件缺失（如 .versionrc.cjs 曾漏提交）：之前只会报"漂移"，方向误导
+      echo "源件缺失  ${src}（分发清单指向不存在文件）"
+      srcmissing=$((srcmissing + 1))
+      continue
+    fi
     if [ ! -f "$TARGET/$dst" ]; then
       echo "缺失  $dst"
       missing=$((missing + 1))
@@ -82,11 +89,11 @@ if [ "$MODE" = "check" ]; then
       --template "$SCRIPT_DIR/lefthook.yml" \
       --local "$TARGET/.lefthook/lefthook-local.yml" || true
   fi
-  if [ "$missing" -eq 0 ] && [ "$drift" -eq 0 ]; then
+  if [ "$missing" -eq 0 ] && [ "$drift" -eq 0 ] && [ "$srcmissing" -eq 0 ]; then
     echo "✔ ${#DIST[@]}/${#DIST[@]} 分发件一致，无缺失无漂移"
     exit 0
   fi
-  echo "✘ 巡检发现：缺失 ${missing} 件、漂移 ${drift} 件（应装 ${#DIST[@]} 件）"
+  echo "✘ 巡检发现：缺失 ${missing} 件、漂移 ${drift} 件、源件缺失 ${srcmissing} 件（应装 ${#DIST[@]} 件）"
   exit 1
 fi
 
