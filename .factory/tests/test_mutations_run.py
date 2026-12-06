@@ -476,3 +476,157 @@ class TestMainSmoke:
         mut.write_stamp("EVIDENCE-2026-08-24.md")
         stamp2 = json.loads((tmp_path / "evidence-stamp.json").read_text(encoding="utf-8"))
         assert stamp2["evidence"] == "EVIDENCE-2026-08-24.md"
+
+
+class TestPerimeterBlobWorktree:
+    """周界指纹工作树口径（2026-12-06 gtsp-wop-service 反哺）。
+
+    旧实现 `git ls-files -s` 读 index：未暂存的周界改动让 stamp 绑旧
+    blob（实测 index 3a76a4a8 vs 工作树 350aed54，戳指向的周界与实际
+    不符）。hash-object 读工作树字节，未跟踪文件同样绑定。
+    """
+
+    @staticmethod
+    def _git_repo(tmp_path):
+        import subprocess
+        cfg_dir = tmp_path / ".factory"
+        cfg_dir.mkdir()
+        cfg = cfg_dir / "factory-local.json"
+        cfg.write_text('{"final_gate_cmd": "true"}', encoding="utf-8")
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "user.email=t@t", "-c", "user.name=t",
+                      "commit", "-qm", "init"]):
+            subprocess.run(["git", "-C", str(tmp_path), *args],
+                           capture_output=True, check=True)
+        return tmp_path
+
+    @staticmethod
+    def _blob(repo, args):
+        import subprocess
+        return subprocess.run(["git", "-C", str(repo), *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_binds_worktree_bytes_not_index(self, tmp_path, monkeypatch):
+        repo = self._git_repo(tmp_path)
+        cfg = repo / ".factory" / "factory-local.json"
+        cfg.write_text('{"final_gate_cmd": "false"}', encoding="utf-8")  # 改后未暂存
+        monkeypatch.setattr(mut, "REPO_ROOT", repo)
+        monkeypatch.setattr(mut, "LOCAL_CFG", cfg)
+        expected = self._blob(repo, ["hash-object", "--", ".factory/factory-local.json"])
+        assert mut.perimeter_blob() == expected
+        # 负例锁回归：index 口径（旧实现）返回旧 blob，必须与本实现不等
+        index_blob = self._blob(repo, ["ls-files", "-s", "--", ".factory/factory-local.json"]).split()[1]
+        assert index_blob != expected
+
+    def test_untracked_config_not_bound(self, tmp_path, monkeypatch):
+        """未跟踪 → None（既有契约：周界未入库不绑定，TestStampRoundtrip 同款）。"""
+        repo = self._git_repo(tmp_path)
+        cfg = repo / ".factory" / "factory-local.json"
+        import subprocess
+        subprocess.run(["git", "-C", str(repo), "rm", "-q", "--cached",
+                        ".factory/factory-local.json"], capture_output=True, check=True)
+        monkeypatch.setattr(mut, "REPO_ROOT", repo)
+        monkeypatch.setattr(mut, "LOCAL_CFG", cfg)
+        assert mut.perimeter_blob() is None
+
+    def test_missing_file_returns_none(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(mut, "REPO_ROOT", tmp_path)
+        monkeypatch.setattr(mut, "LOCAL_CFG", tmp_path / "absent.json")
+        assert mut.perimeter_blob() is None
+
+
+class TestStampOnlyFullCoverage:
+    """--only 子集不得写 stamp（2026-12-06 反哺）：子集全绿同样刷新 stamp
+    = 子集冒充全量，正是 2026-09-01 那次过期证据的成因。仅覆盖全部缺陷
+    （含 --only 恰好列全 id）时才写戳。"""
+
+    @staticmethod
+    def _fixture(tmp_path):
+        (tmp_path / "t1.txt").write_text("A", encoding="utf-8")
+        (tmp_path / "t2.txt").write_text("A", encoding="utf-8")
+        defects = {"defects": [
+            {"id": "D-1", "description": "d", "target": "t1.txt",
+             "find": "A", "replace": "B", "gate": "tests", "expect_block": False},
+            {"id": "D-2", "description": "d", "target": "t2.txt",
+             "find": "A", "replace": "B", "gate": "tests", "expect_block": False},
+        ]}
+        p = tmp_path / "defects.json"
+        p.write_text(json.dumps(defects, ensure_ascii=False), encoding="utf-8")
+        return p
+
+    def _run(self, monkeypatch, tmp_path, defects_path, extra_args):
+        calls = {"stamp": 0}
+
+        def fake_stamp():
+            calls["stamp"] += 1
+            return "fake-blob"
+        monkeypatch.setattr(mut, "REPO_ROOT", tmp_path)
+        monkeypatch.setattr(mut, "STAMP", tmp_path / "stamp-absent.json")
+        monkeypatch.setattr(mut, "FINAL_GATE", ["true"])
+        monkeypatch.setattr(mut, "TESTS_TIMEOUT", 30)
+        monkeypatch.setattr(mut, "write_stamp", fake_stamp)
+        monkeypatch.setattr(sys, "argv",
+                            ["run.py", "--defects", str(defects_path), *extra_args])
+        rc = mut.main()
+        return rc, calls["stamp"]
+
+    def test_full_run_stamps(self, monkeypatch, tmp_path):
+        p = self._fixture(tmp_path)
+        rc, n = self._run(monkeypatch, tmp_path, p, [])
+        assert rc == 0 and n == 1
+
+    def test_only_subset_does_not_stamp(self, monkeypatch, tmp_path, capsys):
+        p = self._fixture(tmp_path)
+        rc, n = self._run(monkeypatch, tmp_path, p, ["--only", "D-1"])
+        assert rc == 0 and n == 0
+        assert "不刷新 evidence-stamp" in capsys.readouterr().out
+
+    def test_only_listing_all_ids_stamps(self, monkeypatch, tmp_path):
+        p = self._fixture(tmp_path)
+        rc, n = self._run(monkeypatch, tmp_path, p, ["--only", "D-1,D-2"])
+        assert rc == 0 and n == 1
+
+
+class TestSigtermRestoresInjection:
+    """SIGTERM 默认直杀不进 finally → 注入残留（2026-12-06 实测 B-106
+    残留，人工还原才恢复）。handler 须先还原 originals 再 128+signum
+    退出。进程级验证：signal handler 只对主线程生效，进程内自测不可行。"""
+
+    def test_sigterm_mid_gate_restores_target(self, tmp_path):
+        import shutil
+        import signal
+        import subprocess
+        import time
+        fx = tmp_path / "fx"
+        (fx / ".factory" / "mutations").mkdir(parents=True)
+        (fx / ".factory" / "factory-local.json").write_text(
+            json.dumps({"final_gate_cmd": "sleep 30"}), encoding="utf-8")
+        (fx / "t.txt").write_text("A", encoding="utf-8")
+        (fx / ".factory" / "mutations" / "defects.json").write_text(
+            json.dumps({"defects": [{
+                "id": "S-1", "description": "d", "target": "t.txt",
+                "find": "A", "replace": "B", "gate": "tests", "expect_block": True,
+            }]}, ensure_ascii=False), encoding="utf-8")
+        shutil.copy(Path(mut.__file__), fx / ".factory" / "mutations" / "run.py")
+        proc = subprocess.Popen(
+            [sys.executable, "-u", ".factory/mutations/run.py"],
+            cwd=fx, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out = err = ""
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if (fx / "t.txt").read_text(encoding="utf-8") == "B":
+                    break
+                if proc.poll() is not None:
+                    pytest.fail(f"run.py 提前退出 rc={proc.returncode}")
+                time.sleep(0.05)
+            else:
+                proc.kill()
+                pytest.fail("15s 内未观察到注入")
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        assert proc.returncode == 143, (out, err)
+        assert (fx / "t.txt").read_text(encoding="utf-8") == "A"
