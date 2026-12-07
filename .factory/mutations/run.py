@@ -503,7 +503,7 @@ def main() -> int:
     # 2026-09-01 那次过期证据的成因（下游实证）。
     if len(defects) < all_count:
         print("  --only 子集：不刷新 evidence-stamp（子集非全量覆盖）")
-    elif blob := write_stamp(cfg_blob_at_start):
+    elif blob := write_stamp(expected_blob=cfg_blob_at_start):
         print(f"  周界指纹已绑定: {blob[:12]}（evidence-stamp.json）")
     return 0
 
