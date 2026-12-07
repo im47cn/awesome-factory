@@ -574,7 +574,7 @@ class TestStampOnlyFullCoverage:
     def _run(self, monkeypatch, tmp_path, defects_path, extra_args):
         calls = {"stamp": 0}
 
-        def fake_stamp(*_args):
+        def fake_stamp(*_args, **_kwargs):
             calls["stamp"] += 1
             return "fake-blob"
         monkeypatch.setattr(mut, "REPO_ROOT", tmp_path)
@@ -635,6 +635,58 @@ class TestStampConfigSnapshot:
         assert mut.write_stamp("EVIDENCE-x.md",
                                expected_blob=mut.perimeter_blob()) is not None
         assert mut.STAMP.exists()
+
+
+class TestMainStampWiring:
+    """main() 全绿出口须以 expected_blob= 关键字传周界快照（PR #37 回归：
+    位置参数落进 evidence，stamp 的留档指针被写成 blob 哈希，「跑中改配置
+    拒写戳」守卫在真实路径恒失效——旧测试全打桩 write_stamp 未抓到）。"""
+
+    @staticmethod
+    def _fixture(tmp_path):
+        (tmp_path / "t1.txt").write_text("A", encoding="utf-8")
+        defects = {"defects": [
+            {"id": "D-1", "description": "d", "target": "t1.txt",
+             "find": "A", "replace": "B", "gate": "tests", "expect_block": False},
+        ]}
+        p = tmp_path / "defects.json"
+        p.write_text(json.dumps(defects, ensure_ascii=False), encoding="utf-8")
+        return p
+
+    def _setup(self, tmp_path, monkeypatch, gate):
+        repo = TestPerimeterBlobWorktree._git_repo(tmp_path)
+        cfg = repo / ".factory" / "factory-local.json"
+        (repo / ".factory" / "mutations").mkdir()
+        (repo / ".factory" / "mutations" / "EVIDENCE-2026-12-06.md").write_text(
+            "e", encoding="utf-8")
+        monkeypatch.setattr(mut, "REPO_ROOT", repo)
+        monkeypatch.setattr(mut, "LOCAL_CFG", cfg)
+        monkeypatch.setattr(mut, "STAMP",
+                            repo / ".factory" / "mutations" / "evidence-stamp.json")
+        monkeypatch.setattr(mut, "FINAL_GATE", gate)
+        monkeypatch.setattr(mut, "TESTS_TIMEOUT", 30)
+        monkeypatch.setattr(sys, "argv",
+                            ["run.py", "--defects", str(self._fixture(repo))])
+        return repo, cfg
+
+    def test_stamp_records_evidence_filename_not_blob(self, tmp_path, monkeypatch):
+        repo, _cfg = self._setup(tmp_path, monkeypatch, ["true"])
+        assert mut.main() == 0
+        stamp = json.loads(mut.STAMP.read_text(encoding="utf-8"))
+        assert stamp["evidence"] == "EVIDENCE-2026-12-06.md"
+        assert stamp["perimeter_blob"] == mut.perimeter_blob()
+
+    def test_config_change_mid_run_refuses_stamp(self, tmp_path, monkeypatch, capsys):
+        # 门命令本身改写周界：main 捕获的开始快照与结束时字节不同源
+        repo, cfg = self._setup(tmp_path, monkeypatch, ["true"])
+        gate = tmp_path / "gate.sh"
+        gate.write_text(f'#!/bin/sh\nprintf \'{{"final_gate_cmd": "false"}}\' > "{cfg}"\n',
+                        encoding="utf-8")
+        gate.chmod(0o755)
+        monkeypatch.setattr(mut, "FINAL_GATE", [str(gate)])
+        assert mut.main() == 0
+        assert not mut.STAMP.exists()
+        assert "拒绝写戳" in capsys.readouterr().err
 
 
 class TestSigtermRestoresInjection:
