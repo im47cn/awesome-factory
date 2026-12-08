@@ -327,8 +327,9 @@ python3 .factory/factory_lib.py parallel-gate --failed-tags /tmp/failed.txt
 prompts 零宿主专名（gauntlet `factory-portability` 门机械化盯防）。
 移植（如 etf-radar）只需：
 
-1. **拷贝** `DISTRIBUTION.json` 的 full 面 + `prompts/` + `tests/` 到目标
-   仓库 `.factory/`（排除 artifacts/locks/worktrees 等运行时产物）。
+1. **拷贝** `DISTRIBUTION.json` 的 full 面 + `prompts/` 到目标
+   仓库 `.factory/`（`tests/` 属 skip 面，不随移植——安装验收与反哺预演
+   在上游跑；排除 artifacts/locks/worktrees 等运行时产物）。
 2. **写目标仓的 `factory-local.json`**：perimeter（目标仓治理/发布面路径）、
    reject_guidance（锚定目标仓 MISSION 判据措辞）、repo_identity /
    reading_scopes / review_basis / final_gate_cmd（目标仓真实测试命令，如
@@ -367,11 +368,12 @@ prompts 零宿主专名（gauntlet `factory-portability` 门机械化盯防）�
 ```
 
 三态语义：**full**（零本地化，blob 直接覆盖，漂移=门禁失败；ADR-009 后
-含全部链脚本、feedback-upstream、omp-isolated.yml、db/schema.sql 与 tests/）；
+含全部链脚本、feedback-upstream、omp-isolated.yml、db/schema.sql）；
 **local**（ADR-009 后**已归零**——历史 local 面 guard.py/factory_lib.py/
 feedback-upstream.sh/tests/ 均数据化升 full，漂移的正道是
 `feedback-upstream.sh` 反哺后追平，不是静默分叉）；
-**skip**（仓特定/运行时产物：MISSION/factory-local.json/mutations 等）。
+**skip**（仓特定/运行时产物：MISSION/factory-local.json/mutations/tests
+等——tests 只在上游自证门灵敏度，下游零消费，不随分发）。
 上游可为 bare 仓（经 git 对象库读）。
 
 漂移闭环：下游热修 → feedback-upstream 反哺 PR → 上游合并 → 下游
@@ -392,6 +394,9 @@ L4 无关）：
   措辞/门命令/仓库参数/上游指针全成数据），guard.py/factory_lib.py/
   feedback-upstream.sh/tests/ 从 local → full，**local 面归零**；PERIMETER
   blob 指纹绑定 EVIDENCE——改配置未重证 kill rate 即非绿。
+- **2026-12-08** `tests/` 从 full 降 **skip**：下游日常门禁对上游测试零
+  消费，同步逐字节搬运只增漂移噪音；安装验收与反哺预演在上游跑。
+  已装仓的 `.factory/tests/` 由各自仓自行移除（上游不远程收回）。
 
 ### 集中巡检与 blame-ignore（B 阶段，ADR-011）
 
