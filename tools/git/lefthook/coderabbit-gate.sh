@@ -16,8 +16,20 @@ set -u
 command -v coderabbit >/dev/null 2>&1 || { echo "[coderabbit] 未安装 coderabbit CLI，跳过（brew install coderabbit）"; exit 0; }
 
 # 登录预检：auth status --agent 秒级返回紧凑 JSON（"authenticated":true 即机器契约，不 grep 散文本）；
-# review 认证失败实测 exit 1 且耗时数秒，前置探测把失败降级为一行跳过提示
-coderabbit auth status --agent 2>&1 | grep -q '"authenticated":true' || { echo "[coderabbit] 未登录，跳过（coderabbit auth login）"; exit 0; }
+# review 认证失败实测 exit 1 且耗时数秒，前置探测把失败降级为一行跳过提示。
+# @date 2026-12-11: authenticated 只代表 CLI 登录态，reviewCredentialStatus 才是 review
+# 请求能否发出的真实凭据——实测出现过 authenticated:true + reviewCredentialStatus=
+# reauthentication_required 的组合，只查前者会让后台 review 无声失败、gate 仍报「已发起」。
+_cr_status="$(coderabbit auth status --agent 2>&1 || true)"
+printf '%s' "$_cr_status" | grep -q '"authenticated":true' || { echo "[coderabbit] 未登录，跳过（coderabbit auth login）"; exit 0; }
+_cr_review="$(printf '%s' "$_cr_status" | sed -n 's/.*"reviewCredentialStatus":"\([^"]*\)".*/\1/p')"
+case "$_cr_review" in
+  ""|ok) ;;
+  reauthentication_required|expired|invalid)
+    echo "[coderabbit] review 凭据不可用（reviewCredentialStatus=${_cr_review}），跳过（coderabbit auth login 重新登录）"; exit 0 ;;
+  *)
+    echo "⚠ [coderabbit] 未知 reviewCredentialStatus=${_cr_review}，按可用处理" ;;
+esac
 
 # 评审异步化（PR #126 Sourcery 评论 3921352579）：建议性闸不占 push——
 # 后台 nohup 运行、日志落盘，push 即时返回；结果跟踪走日志或 coderabbit review findings

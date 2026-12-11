@@ -6,8 +6,24 @@
 set -u
 MSG_FILE="${1:-}"
 
-# git 特殊提交放行（merge/revert/squash 自动生成，不适用规范）
-sed -n '1p' "$MSG_FILE" | grep -qE '^(Merge |Revert |Auto-Merged )' && exit 0
+# git 特殊提交放行（merge/revert/squash 自动生成，不适用规范）。
+# @date 2026-09-20 收紧: 前缀本身可手写, 仅凭前缀放行 = 绕过全部 commitlint 规则;
+# 改为「前缀 + git/平台生成句式」双因子, 校验不过的按常规消息走 commitlint:
+#   Revert:      正文须含 git 标准脚注 This reverts commit <40位hex>（可带尾句点）
+#   Merge:       须为 git 生成句式（branch/tag/remote-tracking branch/remote
+#                branch/pull request/commit 引用打头）
+#   Auto-Merged: 须为平台自动合并句式（「A into B」）
+# 已知局限: 蓄意伪造完整句式仍可绕过（如贴一个真实 sha）, 最终控制权在 CR——
+# 本校验只消灭「随手写前缀」的无成本绕过。
+first_line=$(sed -n '1p' "$MSG_FILE")
+case "$first_line" in
+  'Revert '*)
+    grep -qE '^This reverts commit [0-9a-f]{40}\.?[[:space:]]*$' "$MSG_FILE" && exit 0 ;;
+  'Merge '*)
+    printf '%s\n' "$first_line" | grep -qE '^Merge (branch|tag|remote-tracking branch|remote branch|pull request|commit) ' && exit 0 ;;
+  'Auto-Merged '*)
+    printf '%s\n' "$first_line" | grep -qE '^Auto-Merged .+ into .+$' && exit 0 ;;
+esac
 grep -vE '^\s*(#|$)' "$MSG_FILE" | grep -q . || exit 0
 
 # 无 commitlint → 有 npm 则自动安装；装完优先重新 command -v（Windows/非标
