@@ -19,18 +19,20 @@ set -u
 # 测试文件判定（@date 2026-09-20 修复）: 标签收集面必须限定真正的测试文件。旧实现
 # 收集任意 .py/.java/.go/.ts…, 而 spec_check.py 对非 .py 文件逐行宽松匹配——生产
 # 代码一行注释 '// spec:auth-1' 即可伪造条款覆盖关闭 GAP。按语言惯例试探:
-#   jvm(.java/.kt): src/test/**（Maven/Gradle 标准布局）; go: *_test.go（与生产同目录）;
-#   py: test_*.py / *_test.py; 前端: *.test.* / *.spec.* / __tests__/ 下任意文件
-# （__tests__ 分支不重复列扩展名: 两处调用方均已按扩展名预筛）。
+#   jvm(.java/.kt): src/test/**、src/<x>Test/**（Android androidTest、KMP commonTest/
+#     jvmTest 等）; go: *_test.go（与生产同目录）;
+#   py: test*.py / *_test.py（含 unittest 的 testFoo.py）;
+#   前端: *.test.* / *.spec.*（含 .mjs/.cjs）、__tests__/ 与 test/ 下任意文件
+# （__tests__/test/ 分支不重复列扩展名: 两处调用方均已按扩展名预筛）。
 # 副作用（正向）: .lefthook/spec_check.py 自身非测试命名, 天然排除, 原显式
 # grep -v '^\.lefthook/' 兜底随之吸收, 不再需要。
 is_test_file() {
   case "$1" in
-    *src/test/*.java|*src/test/*.kt) return 0 ;;
+    *src/test/*.java|*src/test/*.kt|*src/*Test/*.java|*src/*Test/*.kt) return 0 ;;
     *_test.go) return 0 ;;
-    */test_*.py|test_*.py|*_test.py) return 0 ;;
-    *.test.ts|*.spec.ts|*.test.tsx|*.spec.tsx|*.test.js|*.spec.js|*.test.jsx|*.spec.jsx) return 0 ;;
-    *__tests__/*) return 0 ;;
+    */test_*.py|test_*.py|*/test[A-Z]*.py|test[A-Z]*.py|*_test.py) return 0 ;;
+    *.test.*|*.spec.*) return 0 ;;
+    *__tests__/*|*/test/*|test/*) return 0 ;;
   esac
   return 1
 }
@@ -49,7 +51,7 @@ for f in "$@"; do
       if git show :"$f" 2>/dev/null | grep -qE 'spec:[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+'; then
         SPECS+=("$f")
       fi;;
-    *.py|*.java|*.go|*.ts|*.tsx|*.js|*.jsx|*.kt) is_test_file "$f" && TESTS+=("$f");;
+    *.py|*.java|*.go|*.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.kt) is_test_file "$f" && TESTS+=("$f");;
   esac
 done
 if [ "${#SPECS[@]}" -eq 0 ]; then
@@ -77,7 +79,7 @@ SPEC_CHECK="$ROOT/.lefthook/spec_check.py"
 # 工作树已删的 tracked 文件跳过。
 while IFS= read -r f; do
   [ -f "$f" ] && is_test_file "$f" && TESTS+=("$f")
-done < <(git ls-files '*.py' '*.java' '*.go' '*.ts' '*.tsx' '*.js' '*.jsx' '*.kt')
+done < <(git ls-files '*.py' '*.java' '*.go' '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs' '*.kt')
 if [ "${#TESTS[@]}" -eq 0 ]; then
   # 有 spec 条款却无任何测试文件：全部条款按缺口计，fail-closed 拦截。
   # 不给 spec_check.py 传裸 --tests（argparse rc=2 用法错误，误导排障）。
