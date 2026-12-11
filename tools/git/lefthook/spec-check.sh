@@ -16,6 +16,27 @@ set -u
 
 [ "$#" -gt 0 ] || exit 0
 
+# 测试文件判定（@date 2026-09-20 修复）: 标签收集面必须限定真正的测试文件。旧实现
+# 收集任意 .py/.java/.go/.ts…, 而 spec_check.py 对非 .py 文件逐行宽松匹配——生产
+# 代码一行注释 '// spec:auth-1' 即可伪造条款覆盖关闭 GAP。按语言惯例试探:
+#   jvm(.java/.kt): src/test/**、src/<x>Test/**（Android androidTest、KMP commonTest/
+#     jvmTest 等）; go: *_test.go（与生产同目录）;
+#   py: test*.py / *_test.py（含 unittest 的 testFoo.py）;
+#   前端: *.test.* / *.spec.*（含 .mjs/.cjs）、__tests__/ 与 test/ 下任意文件
+# （__tests__/test/ 分支不重复列扩展名: 两处调用方均已按扩展名预筛）。
+# 副作用（正向）: .lefthook/spec_check.py 自身非测试命名, 天然排除, 原显式
+# grep -v '^\.lefthook/' 兜底随之吸收, 不再需要。
+is_test_file() {
+  case "$1" in
+    *src/test/*.java|*src/test/*.kt|*src/*Test/*.java|*src/*Test/*.kt) return 0 ;;
+    *_test.go) return 0 ;;
+    */test_*.py|test_*.py|*/test[A-Z]*.py|test[A-Z]*.py|*_test.py) return 0 ;;
+    *.test.*|*.spec.*) return 0 ;;
+    *__tests__/*|*/test/*|test/*) return 0 ;;
+  esac
+  return 1
+}
+
 # 筛选本次提交中的 spec 文档与测试文件。lefthook 的 {staged_files} 含已删除文件
 # （git rm / 重命名的源端），删除/改名 spec 或测试的提交必须放行——文件不存在
 # 的直接跳过，不进入核对面（2026-08-31 审查发现：不过滤则删除类提交必被误拦）。
@@ -30,7 +51,7 @@ for f in "$@"; do
       if git show :"$f" 2>/dev/null | grep -qE 'spec:[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+'; then
         SPECS+=("$f")
       fi;;
-    *.py|*.java|*.go|*.ts|*.tsx|*.js|*.jsx|*.kt) TESTS+=("$f");;
+    *.py|*.java|*.go|*.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.kt) is_test_file "$f" && TESTS+=("$f");;
   esac
 done
 if [ "${#SPECS[@]}" -eq 0 ]; then
@@ -51,14 +72,14 @@ SPEC_CHECK="$ROOT/.lefthook/spec_check.py"
 [ -f "$SPEC_CHECK" ] || SPEC_CHECK="$ROOT/tools/spec_check.py"
 [ -f "$SPEC_CHECK" ] || { echo "[spec-check] 缺 spec_check.py（.lefthook/ 与 tools/ 均无），跳过（CI gauntlet 兜底）"; exit 0; }
 
-# 测试集始终合并 tracked 全集（与 gauntlet 扫描面一致，67c2965b 原则；显式排除
-# .lefthook/ 自身——否则 spec_check.py 副本会被扫入，其源码中的示例串会误报为
-# 孤儿标签）：条款可由未修改的存量测试覆盖，只传本次提交的测试文件会误报 GAP
-# （2026-08-31 审查发现）。工作树已删的 tracked 文件跳过。
+# 测试集始终合并 tracked 全集（与 gauntlet 扫描面一致，67c2965b 原则）: 条款可由
+# 未修改的存量测试覆盖，只传本次提交的测试文件会误报 GAP（2026-08-31 审查发现）。
+# @date 2026-09-20 收紧收集面: 统一走 is_test_file——既挡生产代码伪造标签, 也天然
+# 排除 .lefthook/spec_check.py 副本（非测试命名, 其源码示例串会误报为孤儿标签）。
+# 工作树已删的 tracked 文件跳过。
 while IFS= read -r f; do
-  [ -f "$f" ] && TESTS+=("$f")
-done < <(git ls-files '*.py' '*.java' '*.go' '*.ts' '*.tsx' '*.js' '*.jsx' '*.kt' \
-  | grep -v '^\.lefthook/')
+  [ -f "$f" ] && is_test_file "$f" && TESTS+=("$f")
+done < <(git ls-files '*.py' '*.java' '*.go' '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs' '*.kt')
 if [ "${#TESTS[@]}" -eq 0 ]; then
   # 有 spec 条款却无任何测试文件：全部条款按缺口计，fail-closed 拦截。
   # 不给 spec_check.py 传裸 --tests（argparse rc=2 用法错误，误导排障）。
@@ -87,12 +108,14 @@ if [ "${#TEST_SNAP[@]}" -eq 0 ]; then
 fi
 
 rc=0
-# --tests 是 argparse append 单值项：多文件必须逐个 --tests <f>，
-# 展开成裸位置参数会被拒（rc=2 用法错误，旧回落路径同此 bug）。
-TEST_ARGS=()
-for f in "${TEST_SNAP[@]}"; do TEST_ARGS+=(--tests "$f"); done
-for s in "${SPEC_SNAP[@]}"; do
-  echo "[spec-check] 核对 $s"
-  (cd "$SNAP" && "$PY" "$SPEC_CHECK" --spec "$s" "${TEST_ARGS[@]}") || rc=$?
-done
+# @date 2026-09-20 修复: --spec 是 append 型, 多 spec 必须合并为单进程核对——旧实现
+# 逐 spec 起进程, 核对 spec-B 时 spec-A 的测试标签全部成为 ORPHAN → rc=1 误拦。
+# 合并后 gaps/orphans 对 spec 并集判定（spec_check.py main 的 spec_clauses |= 并集
+# 语义）, 与单 spec 行为一致。
+# --tests 同为 append 单值项: 逐个 --tests <f>, 裸位置参数会被 argparse rc=2 拒。
+CHECK_ARGS=()
+for s in "${SPEC_SNAP[@]}"; do CHECK_ARGS+=(--spec "$s"); done
+for f in "${TEST_SNAP[@]}"; do CHECK_ARGS+=(--tests "$f"); done
+echo "[spec-check] 合并核对 spec: ${SPEC_SNAP[*]} × 测试 ${#TEST_SNAP[@]} 个"
+(cd "$SNAP" && "$PY" "$SPEC_CHECK" "${CHECK_ARGS[@]}") || rc=$?
 exit $rc

@@ -6,8 +6,36 @@
 set -u
 MSG_FILE="${1:-}"
 
-# git 特殊提交放行（merge/revert/squash 自动生成，不适用规范）
-sed -n '1p' "$MSG_FILE" | grep -qE '^(Merge |Revert |Auto-Merged )' && exit 0
+# git 特殊提交放行（merge/revert/squash 自动生成，不适用规范）。
+# @date 2026-09-20 收紧: 前缀本身可手写, 仅凭前缀放行 = 绕过全部 commitlint 规则;
+# 改为「前缀 + git/平台生成句式」双因子, 校验不过的按常规消息走 commitlint:
+#   Revert:      主题须为 git 生成式 Revert "<原主题>"; 正文须有 This reverts commit
+#                <40 或 64 位 hex> 脚注, 且不是 commit-template.txt 的示例 sha
+#                （模板自带示例页脚, 只查页脚存在会被「手写 Revert + 未删模板」绕过）
+#   Merge:       须为 git 生成句式——引用一律带引号（Merge branch 'x' /
+#                Merge remote-tracking branch 'origin/x' / Merge tag 'v1' /
+#                Merge commit 'abc'）, 或平台 PR 句式 Merge pull request #N from ...
+#   Auto-Merged: 须为平台自动合并句式（「A into B」）
+# 已知局限: 蓄意伪造完整句式仍可绕过（如贴一个真实 sha）, 最终控制权在 CR——
+# 本校验只消灭「随手写前缀」的无成本绕过。
+first_line=$(sed -n '1p' "$MSG_FILE")
+# 注意: 不用 case 里的 break（不在循环内, POSIX 未定义）, 用条件组合表达「前缀 + 句式」双因子。
+if printf '%s\n' "$first_line" | grep -qE '^Revert "[^"]+"$'; then
+  # 页脚须为 git 生成的 40/64 位 hex, 且不能只是 commit-template.txt 的示例 sha
+  if grep -qE '^This reverts commit ([0-9a-f]{40}|[0-9a-f]{64})\.?[[:space:]]*$' "$MSG_FILE" \
+     && ! grep -qE '^This reverts commit 667ecc1654a317a13331b17617d973392f415f02\.?[[:space:]]*$' "$MSG_FILE"; then
+    exit 0
+  fi
+fi
+if printf '%s\n' "$first_line" | grep -qE "^Merge (branch|branches|tag|remote-tracking branch|remote branch|commit) '"; then
+  exit 0
+fi
+if printf '%s\n' "$first_line" | grep -qE '^Merge pull request #[0-9]+ from [^ ]+'; then
+  exit 0
+fi
+if printf '%s\n' "$first_line" | grep -qE '^Auto-Merged .+ into .+$'; then
+  exit 0
+fi
 grep -vE '^\s*(#|$)' "$MSG_FILE" | grep -q . || exit 0
 
 # 无 commitlint → 有 npm 则自动安装；装完优先重新 command -v（Windows/非标
