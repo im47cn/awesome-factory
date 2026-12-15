@@ -139,9 +139,10 @@ pom_chain() {
   done
 }
 
-# 目录内没有任何普通文件（软链跟随）→ 0；有文件或目录不可读 → 1；目录不存在 → 0
+# 目录内没有任何普通文件（软链跟随）→ 0；有文件或无法取证（目录不可读、上级不可进入）→ 1；目录不存在 → 0
 dir_fileless() {
   local f rc=0
+  [ -x "${1%/*}" ] || return 1
   [ -e "$1" ] || return 0
   f=$(find -L "$1" -type f -print -quit 2>/dev/null) || rc=$?
   [ "$rc" -eq 0 ] && [ -z "$f" ]

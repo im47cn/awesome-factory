@@ -181,8 +181,9 @@ rm -rf "$T/sub/src/test"
 # T14: src/test 是指向真实测试目录的软链 → 软链里的测试算数, 拦截
 mkdir -p "$T/shared-tests/sub"
 echo 'package sub; class BazTest {}' > "$T/shared-tests/sub/BazTest.java"
-ln -s "$T/shared-tests" "$T/sub/src/test"
-expect "T14 src/test 软链到有测试的目录: 拦截" 1 '未产出 jacoco 报告'
+if ln -s "$T/shared-tests" "$T/sub/src/test" 2>/dev/null; then
+  expect "T14 src/test 软链到有测试的目录: 拦截" 1 '未产出 jacoco 报告'
+else echo "  - T14 src/test 软链: 本机建不了软链, 跳过"; fi
 rm -f "$T/sub/src/test"; rm -rf "$T/shared-tests"
 
 # T15: 子模块没构建过（无 target/）→ 无法证明「无测试」, 拦截
@@ -199,7 +200,8 @@ printf '%s\n' '<project><parent><groupId>demo</groupId><artifactId>root</artifac
 # T18: 测试产物目录不可读 → 不能证明为空, 拦截（find 报错不得当成「空」）
 mkdir -p "$T/sub/target/test-classes/sub"
 chmod 000 "$T/sub/target/test-classes"
-expect "T18 测试产物目录不可读: 无法取证, 拦截" 1 '未产出 jacoco 报告'
+if [ "$(id -u)" -eq 0 ]; then echo "  - T18 测试产物目录不可读: root 不受权限位约束, 跳过"
+else expect "T18 测试产物目录不可读: 无法取证, 拦截" 1 '未产出 jacoco 报告'; fi
 chmod 755 "$T/sub/target/test-classes"; rm -rf "$T/sub/target/test-classes"
 
 # T17: HEAD 有测试、工作区删了没提交 → 构建产物不代表 HEAD, 拦截（同「脏文件不可对齐」口径）
