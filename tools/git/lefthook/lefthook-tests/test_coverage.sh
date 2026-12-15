@@ -6,7 +6,8 @@
 #   行 6466/6525=99.10% 绿; 分支 3117/3181=97.99% <98% → 无预算必红, 预算 32/30 → 扣除后 99.58/98.92 双绿
 # 覆盖: 无预算红线真拦(T1, 兼回归预置零缺陷——缺它 set -u 子 shell 中止旧版 rc=0 静默放行) /
 #       台账缺失不再 fail-closed(T2/T3, 去掉 LEDGER_TOTAL 的核心语义) / 前导零十进制化(T4) /
-#       环境变量注入被预置零阻断(T5, 信任边界) / 预算吃满棘轮上限(T6)
+#       环境变量注入被预置零阻断(T5, 信任边界) / 预算吃满棘轮上限(T6) /
+#       无测试模块出路与八条仍拦的 fail-closed 情形(T10–T18, 带空格检出路径)
 # 兼容 macOS bash 3.2: 不用 mapfile/${var,,}; set -u 空数组用 ${DIRS[@]+...} 守卫
 set -u
 
@@ -138,6 +139,76 @@ expect "T8 pom exclude 无后缀: 直接匹配" 0 ''
 # T9: 排除的是别的类（Wrong.class）→ Bar 仍按收集缺口拦截（fail-closed 语义不放宽）
 pom_with_exclude '**/demo/Wrong.class'
 expect "T9 pom exclude 别的类: Bar 仍拦收集缺口" 1 '收集缺口'
+
+# ── 无测试模块的出路（2026-12-15: 纯接口/DTO 模块改一行即永久红, 无可达豁免路径）──
+# 场景: 子模块 sub 是 maven 模块、构建过(target/ 在)、src/test 与 target/test-classes 都空 →
+#       跑不起测试 JVM, 永远产不出 jacoco 报告 → 按「无测试基建」提示放行并明示未度量;
+#       有测试源码/测试产物/未构建/无 pom/工作区与 HEAD 不一致 任一情形仍按收集缺口拦截（fail-closed）。
+# 新开临时仓且检出路径带空格: 门禁的路径处理在带空格目录下同样成立（Windows Git Bash 常见）
+SP=$(mktemp -d "${TMPDIR:-/tmp}/cov sp.XXXXXX"); DIRS+=("$SP")
+mkdir -p "$SP/cov space"
+TMPDIR="$SP/cov space" mkrepo
+mkdir -p "$T/sub/src/main/java/sub" "$T/sub/target/classes"
+echo 'package sub; public interface Baz {}' > "$T/sub/src/main/java/sub/Baz.java"
+printf '%s\n' '<project><parent><groupId>demo</groupId><artifactId>root</artifactId></parent>' \
+  '<artifactId>sub</artifactId></project>' > "$T/sub/pom.xml"
+git -C "$T" add -A
+git -C "$T" -c commit.gpgsign=false commit -qm ahead3
+# 全量红线预算(同 T2): 新仓不带预算文件, 不写会先撞 97.99%<98% 红线, 测不到 sub 的分类
+printf 'BUDGET_LINE_MISSED=32\nBUDGET_BRANCH_MISSED=30\n' > "$T/.lefthook/coverage-budget.env"
+
+# T10: 子模块构建过、无测试源码也无测试产物 → 提示放行（旧版此处误拦 rc=1「未产出 jacoco 报告」）
+expect "T10 子模块无测试: 提示放行" 0 '无测试源码模块放行'
+
+# T11: 补上测试源码（无报告）→ 有测试却无报告 = 收集缺口, 拦截
+mkdir -p "$T/sub/src/test/java/sub"
+echo 'package sub; class BazTest {}' > "$T/sub/src/test/java/sub/BazTest.java"
+expect "T11 有测试源码无报告: 仍拦收集缺口" 1 '未产出 jacoco 报告'
+rm -rf "$T/sub/src/test"
+
+# T12: 测试源码在自定义目录（pom 的 testSourceDirectory / build-helper）→ 编译进 target/test-classes → 拦截
+mkdir -p "$T/sub/target/test-classes/sub"
+echo 'x' > "$T/sub/target/test-classes/sub/BazTest.class"
+expect "T12 测试产物非空(自定义测试目录): 拦截" 1 '未产出 jacoco 报告'
+rm -rf "$T/sub/target/test-classes"
+
+# T13: src/test 下只有资源文件也算测试基建 → 拦截
+mkdir -p "$T/sub/src/test/resources"
+echo 'k=v' > "$T/sub/src/test/resources/app.properties"
+expect "T13 src/test 只剩资源: 仍算测试基建, 拦截" 1 '未产出 jacoco 报告'
+rm -rf "$T/sub/src/test"
+
+# T14: src/test 是指向真实测试目录的软链 → 软链里的测试算数, 拦截
+mkdir -p "$T/shared-tests/sub"
+echo 'package sub; class BazTest {}' > "$T/shared-tests/sub/BazTest.java"
+ln -s "$T/shared-tests" "$T/sub/src/test"
+expect "T14 src/test 软链到有测试的目录: 拦截" 1 '未产出 jacoco 报告'
+rm -f "$T/sub/src/test"; rm -rf "$T/shared-tests"
+
+# T15: 子模块没构建过（无 target/）→ 无法证明「无测试」, 拦截
+rm -rf "$T/sub/target"
+expect "T15 子模块未构建: 无法取证, 拦截" 1 '未产出 jacoco 报告'
+mkdir -p "$T/sub/target/classes"
+
+# T16: 子模块无 pom → 不是 maven 模块, 拦截
+rm -f "$T/sub/pom.xml"
+expect "T16 子模块无 pom: 无法取证, 拦截" 1 '未产出 jacoco 报告'
+printf '%s\n' '<project><parent><groupId>demo</groupId><artifactId>root</artifactId></parent>' \
+  '<artifactId>sub</artifactId></project>' > "$T/sub/pom.xml"
+
+# T18: 测试产物目录不可读 → 不能证明为空, 拦截（find 报错不得当成「空」）
+mkdir -p "$T/sub/target/test-classes/sub"
+chmod 000 "$T/sub/target/test-classes"
+expect "T18 测试产物目录不可读: 无法取证, 拦截" 1 '未产出 jacoco 报告'
+chmod 755 "$T/sub/target/test-classes"; rm -rf "$T/sub/target/test-classes"
+
+# T17: HEAD 有测试、工作区删了没提交 → 构建产物不代表 HEAD, 拦截（同「脏文件不可对齐」口径）
+mkdir -p "$T/sub/src/test/java/sub"
+echo 'package sub; class BazTest {}' > "$T/sub/src/test/java/sub/BazTest.java"
+git -C "$T" add sub
+git -C "$T" -c commit.gpgsign=false commit -qm tests
+rm -rf "$T/sub/src/test"
+expect "T17 HEAD 有测试但工作区删了: 脏树不放行" 1 '不能按无测试放行'
 
 echo "PASS=$PASS FAIL=$FAIL"
 exit $FAIL
