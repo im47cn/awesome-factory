@@ -5,7 +5,7 @@
 # 红线（分层，与 steering/testing-standards.md「覆盖率阈值」同口径）:
 #   变更行: java ≥98%、python/ts ≥90%（diff-cover 增量检查，light/full 双模式）
 #   java 全量（存量+新增）: JaCoCo 报告级行/分支 ≥98%（full 模式执行，红线主门槛）
-# 无测试基础设施/无产物时提示后放行（全量兜底在 full）
+# 无测试基础设施/无产物时提示后放行（全量兜底在 full；java 模块无测试同理（构建产物与 src/test 均空），变更行明示未度量）
 set -u
 MODE="${1:-light}"
 FAIL_UNDER_JAVA=98
@@ -137,6 +137,15 @@ pom_chain() {
     pom="$up/pom.xml"
     depth=$((depth + 1))
   done
+}
+
+# 目录内没有任何普通文件（软链跟随）→ 0；有文件或无法取证（目录不可读、上级不可进入）→ 1；目录不存在 → 0
+dir_fileless() {
+  local f rc=0
+  [ -x "${1%/*}" ] || return 1
+  [ -e "$1" ] || return 0
+  f=$(find -L "$1" -type f -print -quit 2>/dev/null) || rc=$?
+  [ "$rc" -eq 0 ] && [ -z "$f" ]
 }
 
 # 从 --unified=0 diff 提取新增行号。只解析 @@ 头, 不读内容行——
@@ -281,7 +290,9 @@ if [ "$HAS_JAVA" = 1 ]; then
         echo "[cov] ▶ $d: mvn clean test + jacoco report + 全量红线(行/分支 ≥${FAIL_UNDER_JAVA}%) + diff-cover 变更行(≥${FAIL_UNDER_JAVA}%)"
         # 全限定插件三连: 无需 pom 预配 jacoco（prepare-agent 默认注入 argLine）
         # clean 防增量漏编: ff/切分支后 mtime 粒度内批量写文件, 增量编译可能漏编致旧 class 语义误拦（gateway 2026-09-05 实证: 脏 target 8 测试失败, clean 后 1212 全绿）
-        "${MVN[@]}" -q clean org.jacoco:jacoco-maven-plugin:prepare-agent test org.jacoco:jacoco-maven-plugin:report
+        # -Dmaven.test.skip=false: 命令行属性压过 MAVEN_OPTS / MAVEN_ARGS / .mvn/maven.config / settings / pom 属性里的跳过设置,
+        # 测试编译不被本机配置整体关掉（否则 target/test-classes 空 ≠ 无测试, 下方无测试模块的放行判据失真）
+        "${MVN[@]}" -q -Dmaven.test.skip=false clean org.jacoco:jacoco-maven-plugin:prepare-agent test org.jacoco:jacoco-maven-plugin:report
         rc=$?
         [ $rc -ne 0 ] && exit 1
         xmls=$(ls -- target/site/jacoco/jacoco.xml */target/site/jacoco/jacoco.xml 2>/dev/null || true)
@@ -336,10 +347,11 @@ if [ "$HAS_JAVA" = 1 ]; then
         printf '%s\n' "$dc_out" | grep -q 'No lines with coverage information' && dc_no_lines=1
         # 判据只认证据: 把 diff 新增行号与 jacoco 报告里该源文件的插桩行号求交, 不猜源码语义。
         # 只要变更集含 src/main/java, 每个文件都必须能对到证据（插桩行, 或 pom 显式 <exclude>）;
+        # 唯一例外: 所在模块无测试源码（跑不起测试 JVM, 永远产不出报告）——提示后放行, 见下
         # 对不到即拦截——不看 diff-cover 是否报了行, 它报了别的文件的行恰恰掩盖了被漏收的文件。
         # diff-cover 报 "No lines" 时分类结果是唯一判据: 全为声明性/被排除 → 放行, 含可执行行 → 拦截。
         if [ "$dc_rc" -eq 0 ] && [ "$JAVA_MAIN_CHANGED" = 1 ]; then
-          unresolved_n=0; checkable_n=0; nonexec_n=0; excluded_n=0
+          unresolved_n=0; checkable_n=0; nonexec_n=0; excluded_n=0; untested_n=0; untested_mods=''
           # 只取本迭代模块的 java 文件: 根迭代跳过 backend/, 否则同一文件被两个 d 重复分类
           if [ "$d" = "." ]; then
             java_files=$(printf '%s\n' "$changed" | grep -vE '^backend/' | grep -E '(^|/)src/main/java/.*\.java$' || true)
@@ -353,6 +365,23 @@ if [ "$HAS_JAVA" = 1 ]; then
             abs_mod=$d; [ "$mod" = "." ] || abs_mod="$d/$mod"
             report="$REPO/$abs_mod/target/site/jacoco/jacoco.xml"
             if [ ! -r "$report" ]; then
+              # 无测试的模块跑不起测试 JVM → 无 exec → 永远产不出报告: 这是「无测试基建」而不是
+              # 收集缺口, 按脚本头承诺提示后放行（否则纯接口/DTO 模块改一行即永久红, 且无可达豁免路径）。
+              # 证据取本次 clean test 的构建产物, 不读 pom 文本: 模块是 maven 模块且构建过(pom 在、target/ 在)、
+              # 没编译/拷贝出任何测试产物（target/test-classes 空: 自定义测试目录、build-helper、远端父 pom 的
+              # 配置都反映在产物里）、默认测试目录 src/test 也空（兜住 pom 里显式写死 skip 的情况）、
+              # 模块目录与全仓 pom.xml 均与 HEAD 一致（产物来自工作区构建: 模块内未提交的测试增删、pom 里未提交的
+              # 测试目录配置都让产物偏离 HEAD; diff 来自 COMPARE...HEAD）。任一条不满足仍按收集缺口拦截。
+              # shortcut: 自定义 testOutputDirectory 的产物不在 target/test-classes, 真遇到再读 pom 的该元素
+              if [ -f "$REPO/$abs_mod/pom.xml" ] && [ -d "$REPO/$abs_mod/target" ] \
+                 && dir_fileless "$REPO/$abs_mod/target/test-classes" && dir_fileless "$REPO/$abs_mod/src/test"; then
+                if ! git -C "$REPO" diff --quiet HEAD -- ":(literal)$abs_mod" ':(glob)**/pom.xml' 2>/dev/null; then
+                  echo "✗ [cov] $cf 所在模块($abs_mod) 无测试, 但该模块目录或仓内 pom.xml 有未提交改动——构建产物不代表 HEAD, 不能按无测试放行"
+                  unresolved_n=$((unresolved_n + 1)); continue
+                fi
+                case " $untested_mods " in *" $abs_mod "*) ;; *) untested_mods="$untested_mods $abs_mod" ;; esac
+                untested_n=$((untested_n + 1)); continue
+              fi
               echo "✗ [cov] $cf 所属模块($abs_mod)未产出 jacoco 报告——报告收集缺口, 不能按排除放行"
               unresolved_n=$((unresolved_n + 1)); continue
             fi
@@ -412,6 +441,10 @@ if [ "$HAS_JAVA" = 1 ]; then
             fi
             if [ -n "$hit" ]; then checkable_n=$((checkable_n + 1)); else nonexec_n=$((nonexec_n + 1)); fi
           done <<< "$java_files"
+          # 放行不等于已度量: 明示哪些变更行既没进红线, 也没进 diff-cover 分母
+          if [ "$untested_n" -gt 0 ]; then
+            echo "[cov] ⚠ 无测试源码模块放行: ${untested_n} 个变更 java 文件所在模块(${untested_mods# }) 无测试, 产不出 jacoco 报告——这些变更行未经覆盖率度量, 也不在 diff-cover 分母内"
+          fi
           if [ "$unresolved_n" -gt 0 ]; then
             echo "✗ [cov] 变更含 src/main/java 源码, 但有文件对不到覆盖率证据——报告收集缺口, 不能放行"
             dc_rc=1
