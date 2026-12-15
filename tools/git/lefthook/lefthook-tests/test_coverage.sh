@@ -7,7 +7,7 @@
 # 覆盖: 无预算红线真拦(T1, 兼回归预置零缺陷——缺它 set -u 子 shell 中止旧版 rc=0 静默放行) /
 #       台账缺失不再 fail-closed(T2/T3, 去掉 LEDGER_TOTAL 的核心语义) / 前导零十进制化(T4) /
 #       环境变量注入被预置零阻断(T5, 信任边界) / 预算吃满棘轮上限(T6) /
-#       无测试模块出路: 一条放行、门禁构建强制编译测试、十条仍拦的 fail-closed 情形(T10–T21, 带空格检出路径)
+#       无测试模块出路: 一条放行、门禁构建强制编译测试、十一条仍拦的 fail-closed 情形(T10–T22, 带空格检出路径)
 # 兼容 macOS bash 3.2: 不用 mapfile/${var,,}; set -u 空数组用 ${DIRS[@]+...} 守卫
 set -u
 
@@ -221,6 +221,15 @@ chmod 755 "$T/sub/target"; rm -rf "$T/sub/target/test-classes"
 echo '<!-- wip -->' >> "$T/pom.xml"
 expect "T21 pom.xml 有未提交改动: 脏树不放行" 1 '不能按无测试放行'
 git -C "$T" checkout -q -- pom.xml
+
+# T22: 仓内别处的 pom.xml（既非根也非本模块）有未提交改动 → 同样拦; 只看根 pom 或只看模块目录都会漏掉它
+mkdir -p "$T/other"
+printf '%s\n' '<project><artifactId>other</artifactId></project>' > "$T/other/pom.xml"
+git -C "$T" add other
+git -C "$T" -c commit.gpgsign=false commit -qm other
+echo '<!-- wip -->' >> "$T/other/pom.xml"
+expect "T22 别处 pom.xml 有未提交改动: 脏树不放行" 1 '不能按无测试放行'
+git -C "$T" checkout -q -- other/pom.xml
 
 # T17: HEAD 有测试、工作区删了没提交 → 构建产物不代表 HEAD, 拦截（同「脏文件不可对齐」口径）
 mkdir -p "$T/sub/src/test/java/sub"
