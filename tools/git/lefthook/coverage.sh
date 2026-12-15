@@ -290,7 +290,9 @@ if [ "$HAS_JAVA" = 1 ]; then
         echo "[cov] ▶ $d: mvn clean test + jacoco report + 全量红线(行/分支 ≥${FAIL_UNDER_JAVA}%) + diff-cover 变更行(≥${FAIL_UNDER_JAVA}%)"
         # 全限定插件三连: 无需 pom 预配 jacoco（prepare-agent 默认注入 argLine）
         # clean 防增量漏编: ff/切分支后 mtime 粒度内批量写文件, 增量编译可能漏编致旧 class 语义误拦（gateway 2026-09-05 实证: 脏 target 8 测试失败, clean 后 1212 全绿）
-        "${MVN[@]}" -q clean org.jacoco:jacoco-maven-plugin:prepare-agent test org.jacoco:jacoco-maven-plugin:report
+        # -Dmaven.test.skip=false: 命令行属性压过 MAVEN_OPTS / MAVEN_ARGS / .mvn/maven.config / settings / pom 属性里的跳过设置,
+        # 测试编译不被本机配置整体关掉（否则 target/test-classes 空 ≠ 无测试, 下方无测试模块的放行判据失真）
+        "${MVN[@]}" -q -Dmaven.test.skip=false clean org.jacoco:jacoco-maven-plugin:prepare-agent test org.jacoco:jacoco-maven-plugin:report
         rc=$?
         [ $rc -ne 0 ] && exit 1
         xmls=$(ls -- target/site/jacoco/jacoco.xml */target/site/jacoco/jacoco.xml 2>/dev/null || true)
@@ -367,13 +369,14 @@ if [ "$HAS_JAVA" = 1 ]; then
               # 收集缺口, 按脚本头承诺提示后放行（否则纯接口/DTO 模块改一行即永久红, 且无可达豁免路径）。
               # 证据取本次 clean test 的构建产物, 不读 pom 文本: 模块是 maven 模块且构建过(pom 在、target/ 在)、
               # 没编译/拷贝出任何测试产物（target/test-classes 空: 自定义测试目录、build-helper、远端父 pom 的
-              # 配置都反映在产物里）、默认测试目录 src/test 也空（排除有测试却被 maven.test.skip 跳过）、
-              # 模块与 HEAD 一致（产物来自工作区, diff 来自 COMPARE...HEAD）。任一条不满足仍按收集缺口拦截。
+              # 配置都反映在产物里）、默认测试目录 src/test 也空（兜住 pom 里显式写死 skip 的情况）、
+              # 模块目录与全仓 pom.xml 均与 HEAD 一致（产物来自工作区构建: 模块内未提交的测试增删、pom 里未提交的
+              # 测试目录配置都让产物偏离 HEAD; diff 来自 COMPARE...HEAD）。任一条不满足仍按收集缺口拦截。
               # shortcut: 自定义 testOutputDirectory 的产物不在 target/test-classes, 真遇到再读 pom 的该元素
               if [ -f "$REPO/$abs_mod/pom.xml" ] && [ -d "$REPO/$abs_mod/target" ] \
                  && dir_fileless "$REPO/$abs_mod/target/test-classes" && dir_fileless "$REPO/$abs_mod/src/test"; then
-                if ! git -C "$REPO" diff --quiet HEAD -- ":(literal)$abs_mod" 2>/dev/null; then
-                  echo "✗ [cov] $cf 所在模块($abs_mod) 无测试, 但工作区有未提交改动——构建产物不代表 HEAD, 不能按无测试放行"
+                if ! git -C "$REPO" diff --quiet HEAD -- ":(literal)$abs_mod" ':(glob)**/pom.xml' 2>/dev/null; then
+                  echo "✗ [cov] $cf 所在模块($abs_mod) 无测试, 但该模块目录或仓内 pom.xml 有未提交改动——构建产物不代表 HEAD, 不能按无测试放行"
                   unresolved_n=$((unresolved_n + 1)); continue
                 fi
                 case " $untested_mods " in *" $abs_mod "*) ;; *) untested_mods="$untested_mods $abs_mod" ;; esac

@@ -7,7 +7,7 @@
 # 覆盖: 无预算红线真拦(T1, 兼回归预置零缺陷——缺它 set -u 子 shell 中止旧版 rc=0 静默放行) /
 #       台账缺失不再 fail-closed(T2/T3, 去掉 LEDGER_TOTAL 的核心语义) / 前导零十进制化(T4) /
 #       环境变量注入被预置零阻断(T5, 信任边界) / 预算吃满棘轮上限(T6) /
-#       无测试模块出路与八条仍拦的 fail-closed 情形(T10–T18, 带空格检出路径)
+#       无测试模块出路: 一条放行、门禁构建强制编译测试、十条仍拦的 fail-closed 情形(T10–T21, 带空格检出路径)
 # 兼容 macOS bash 3.2: 不用 mapfile/${var,,}; set -u 空数组用 ${DIRS[@]+...} 守卫
 set -u
 
@@ -20,7 +20,7 @@ ok()  { PASS=$((PASS+1)); echo "  ✓ $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  ✗ $1"; }
 # shellcheck disable=SC2329  # 经 trap cleanup EXIT 间接调用
 cleanup() {
-  for d in ${DIRS[@]+"${DIRS[@]}"}; do rm -rf "$d" "$d.git" 2>/dev/null; done
+  for d in ${DIRS[@]+"${DIRS[@]}"}; do rm -rf "$d" "$d.git" "$d.args" 2>/dev/null; done
 }
 trap cleanup EXIT
 
@@ -33,6 +33,7 @@ mkrepo() { # → $T: 临时仓, 已推 origin(@{push} 可解析), 桩 mvn/mvnd/d
   # 按报告对证据, 无 sourcefile 即「收集缺口」拦截; 报告级 counter 置文档序最后供 jacoco_totals 取值
   cat > "$T/stubs/mvn" <<'EOF'
 #!/bin/bash
+printf '%s\n' "$*" >> "${COV_STUB_ARGS:-/dev/null}"   # 记下门禁调 mvn 的参数（仓库外, 不弄脏工作区）
 mkdir -p target/site/jacoco
 printf '%s\n' '<report name="t">' \
   '<package name="demo">' \
@@ -67,7 +68,7 @@ EOF
 }
 
 OUT=''; RC=0
-run_cov() { OUT=$(cd "$T" && env PATH="$T/stubs:$PATH" bash "$COV" full 2>&1); RC=$?; }
+run_cov() { OUT=$(cd "$T" && env PATH="$T/stubs:$PATH" COV_STUB_ARGS="$T.args" bash "$COV" full 2>&1); RC=$?; }
 
 expect() { # $1=用例名 $2=期望rc $3=输出须含的字面量(可空)
   run_cov
@@ -157,8 +158,13 @@ git -C "$T" -c commit.gpgsign=false commit -qm ahead3
 # 全量红线预算(同 T2): 新仓不带预算文件, 不写会先撞 97.99%<98% 红线, 测不到 sub 的分类
 printf 'BUDGET_LINE_MISSED=32\nBUDGET_BRANCH_MISSED=30\n' > "$T/.lefthook/coverage-budget.env"
 
-# T10: 子模块构建过、无测试源码也无测试产物 → 提示放行（旧版此处误拦 rc=1「未产出 jacoco 报告」）
-expect "T10 子模块无测试: 提示放行" 0 '无测试源码模块放行'
+# T10: 子模块构建过、无测试源码也无测试产物 → 提示放行并点名模块（旧版此处误拦 rc=1「未产出 jacoco 报告」）
+expect "T10 子模块无测试: 提示放行" 0 '所在模块(./sub) 无测试'
+
+# T19: 门禁自己的构建强制编译测试——命令行属性压过 MAVEN_OPTS / .mvn/maven.config / settings / pom 里的
+# maven.test.skip, 否则「test-classes 空」会被当成本机跳过测试的无测试模块放行
+if grep -q -- '-Dmaven.test.skip=false' "$T.args"; then ok "T19 门禁构建带 -Dmaven.test.skip=false"
+else bad "T19 门禁构建带 -Dmaven.test.skip=false"; fi
 
 # T11: 补上测试源码（无报告）→ 有测试却无报告 = 收集缺口, 拦截
 mkdir -p "$T/sub/src/test/java/sub"
@@ -203,6 +209,18 @@ chmod 000 "$T/sub/target/test-classes"
 if [ "$(id -u)" -eq 0 ]; then echo "  - T18 测试产物目录不可读: root 不受权限位约束, 跳过"
 else expect "T18 测试产物目录不可读: 无法取证, 拦截" 1 '未产出 jacoco 报告'; fi
 chmod 755 "$T/sub/target/test-classes"; rm -rf "$T/sub/target/test-classes"
+
+# T20: 测试产物目录的上级不可进入 → 「存在性判假」不得当成「不存在=空」, 拦截
+mkdir -p "$T/sub/target/test-classes/sub"
+chmod 000 "$T/sub/target"
+if [ "$(id -u)" -eq 0 ]; then echo "  - T20 测试产物上级目录不可进入: root 不受权限位约束, 跳过"
+else expect "T20 测试产物上级目录不可进入: 无法取证, 拦截" 1 '未产出 jacoco 报告'; fi
+chmod 755 "$T/sub/target"; rm -rf "$T/sub/target/test-classes"
+
+# T21: 决定测试编译的构建配置(pom.xml)与 HEAD 不一致 → 产物不代表 HEAD, 拦截（模块目录本身干净）
+echo '<!-- wip -->' >> "$T/pom.xml"
+expect "T21 pom.xml 有未提交改动: 脏树不放行" 1 '不能按无测试放行'
+git -C "$T" checkout -q -- pom.xml
 
 # T17: HEAD 有测试、工作区删了没提交 → 构建产物不代表 HEAD, 拦截（同「脏文件不可对齐」口径）
 mkdir -p "$T/sub/src/test/java/sub"
