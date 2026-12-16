@@ -8,11 +8,11 @@ plugin_lock 因 HEAD 树缺文件连锁失败）。
 
 issue #109 补密闭两缺口（根因同源：os.environ 逐字渗漏进子进程）：
 - PATH 白名单：只留测试链真正依赖的目录（python3/git/bash 所在目录
-  ∪ /usr/bin:/bin）。宿主 PATH 可见 sourcery（pip user bin）时，
-  夹具内 sync-from-upstream.sh 的 `command -v sourcery` 探测通过 →
-  发真网络请求 → 套件挂起/超时（本机 300s 超时实证）。锚定解析强制
-  走 POSIX 标准目录——宿主 PATH 永不参与白名单推导，锚定工具与
-  sourcery 同目录共存（homebrew bin 等）不可再泄漏（PR #111 评论①）。
+  ∪ /usr/bin:/bin）。宿主私有目录（pip user bin 等）整体剥除：夹具内
+  脚本若按 `command -v` 探测到宿主工具并发真网络请求，套件会挂起/超时
+  （issue #109 本机 300s 超时实证）。锚定解析强制走 POSIX 标准目录——
+  宿主 PATH 永不参与白名单推导，锚定工具与宿主私有工具同目录共存
+  （homebrew bin 等）不可再泄漏（PR #111 评论①）。
 - GIT_CONFIG_GLOBAL/SYSTEM=/dev/null：宿主全局 gitconfig 的
   commit.gpgsign=true 使夹具 commit rc=128（gpg 签名失败）。命令行
   -c 与 GIT_AUTHOR_* 等环境变量注入优先级高于文件配置，不受影响
@@ -49,12 +49,12 @@ def _sealed_path() -> str:
     """PATH 白名单：锚定工具所在目录 ∪ POSIX 标准目录。
 
     目录级白名单（非工具级）：够跑 python3→bash→git 测试链即可，
-    宿主私有目录（pip user bin 等）整体剥除——sourcery 不可见 →
-    夹具闸 command -v 探测跳过 → 零出网（issue #109 陷阱①）。
+    宿主私有目录（pip user bin 等）整体剥除——宿主私有工具不可见，
+    夹具脚本探测不到即零出网（issue #109 陷阱①）。
 
     锚定解析强制走 POSIX 标准目录（PR #111 Sourcery 评论①）：宿主
-    PATH 永不参与白名单推导——锚定工具与 sourcery 同目录共存时
-    （如 homebrew bin 同时装 python3 与 sourcery），该目录不可再
+    PATH 永不参与白名单推导——锚定工具与宿主私有工具同目录共存时
+    （如 homebrew bin 同时装 python3 与其它工具），该目录不可再
     泄漏进白名单。锚定工具均在标准目录内可解析（/usr/bin/python3、
     /usr/bin/git、/bin/bash），解析失败亦有 _FALLBACK_DIRS 兜底。
     """

@@ -216,9 +216,9 @@ cat > "$T/lefthook.yml" <<'YML'
 pre-push:
   piped: true
   jobs:
-    sourcery-gate:
+    coderabbit-gate:
       use_stdin: true
-      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/sourcery-gate.sh {push_files}
+      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/coderabbit-gate.sh {push_files}
 YML
 out=$(bash "$GATES/gates-install.sh" --repo "$T" 2>&1); irc=$?
 if [ "$irc" -eq 0 ] \
@@ -232,15 +232,12 @@ echo "# drift" >> "$T/.lefthook/mutation-gate.sh"
 bash "$GATES/gates-install.sh" --repo "$T" --check >/dev/null 2>&1; crc=$?
 if [ "$crc" -eq 1 ]; then ok "T10 full 漂移 → --check 失败"; else bad "T10 漂移后 --check 应 rc=1 却 rc=$crc"; fi
 
-# T11: lefthook.yml job 幂等注入: 锚位在 sourcery 之后, 重复安装不重复
+# T11: lefthook.yml job 幂等注入: 锚位在 coderabbit 之后, 重复安装不重复
 mkrepo; printf '{\n  "compilerOptions": {}\n}\n' > "$T/tsconfig.json"
 cat > "$T/lefthook.yml" <<'YML'
 pre-push:
   piped: true
   jobs:
-    sourcery-gate:
-      use_stdin: true
-      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/sourcery-gate.sh {push_files}
     coderabbit-gate:
       use_stdin: true
       run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/coderabbit-gate.sh {push_files}
@@ -248,7 +245,7 @@ YML
 bash "$GATES/gates-install.sh" --repo "$T" >/dev/null 2>&1
 c1=$(grep -c '^    mutation-gate:' "$T/lefthook.yml" 2>/dev/null || echo 0)
 lm=$(grep -n '^    mutation-gate:' "$T/lefthook.yml" 2>/dev/null | head -1 | cut -d: -f1)
-ls=$(grep -n 'sourcery-gate.sh {push_files}' "$T/lefthook.yml" 2>/dev/null | head -1 | cut -d: -f1)
+ls=$(grep -n 'coderabbit-gate.sh {push_files}' "$T/lefthook.yml" 2>/dev/null | head -1 | cut -d: -f1)
 bash "$GATES/gates-install.sh" --repo "$T" >/dev/null 2>&1
 c2=$(grep -c '^    mutation-gate:' "$T/lefthook.yml" 2>/dev/null || echo 0)
 if [ "$c1" = "1" ] && [ "$c2" = "1" ] && [ -n "$lm" ] && [ -n "$ls" ] && [ "$lm" -gt "$ls" ] \
@@ -276,9 +273,9 @@ pre-commit:
       run: echo wrong-hook
 pre-push:
   jobs:
-    sourcery-gate:
+    coderabbit-gate:
       use_stdin: true
-      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/sourcery-gate.sh {push_files}
+      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/coderabbit-gate.sh {push_files}
   parallel: true
 YML
 bash "$GATES/gates-install.sh" --repo "$T" >/dev/null 2>&1
@@ -317,9 +314,9 @@ cat > "$T/lefthook.yml" <<'YML'
 pre-push:
   piped: true
   jobs:
-    sourcery-gate:
+    coderabbit-gate:
       use_stdin: true
-      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/sourcery-gate.sh {push_files}
+      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/coderabbit-gate.sh {push_files}
 YML
 out=$(bash "$GATES/gates-install.sh" --repo "$T" 2>&1); irc=$?
 if [ "$irc" -eq 0 ] && [ ! -e "$T/stryker.config.json" ] \

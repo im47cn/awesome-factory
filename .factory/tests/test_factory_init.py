@@ -44,7 +44,7 @@ E2E:
       -o addopts= -q（重跑两次结果一致；产物内容确定性由 F19/E1 保证）
 
 分发约束：tools/ 不在 DISTRIBUTION full 面——下游仓 running 本文件时
-工具不存在，skipif（对齐 test_sourcery_gate 仓侧闸先例）。
+工具不存在，skipif。
 """
 
 from __future__ import annotations

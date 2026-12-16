@@ -23,6 +23,7 @@
 import glob
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -391,30 +392,30 @@ class TestPR105ReviewRegressions:
         assert status.strip() == "?? .git-blame-ignore-revs", \
             "首建 ignore 留工作树（untracked），随下次真追平入库"
 
-    def test_sourcery_rejection_leaves_no_temp_files(self, repos, tmp_path, private_tmp):
-        """评论 3：Sourcery 拒绝（set -e 中途退出）后无暂存文件泄漏。"""
+    def test_midway_exit_leaves_no_temp_files(self, repos, tmp_path, private_tmp):
+        """评论 3：追平循环中途退出后无暂存文件泄漏。"""
         up, dn, _ = repos
         fake = tmp_path / "bin"
         fake.mkdir()
-        # 计数 fake：首次（基线闸）放行，第二次（追平后闸）拒绝——精确命中
-        # 「追平后 Sourcery 拒绝」的中途退出路径
-        (fake / "sourcery").write_text(
+        # 桩 git：cat-file 一律失败——命中 full 面补齐的「上游 blob 拉取失败」中途退出
+        real_git = shutil.which("git")
+        (fake / "git").write_text(
             "#!/bin/sh\n"
-            'n=$(($(cat "$0.calls" 2>/dev/null || echo 0) + 1)); echo "$n" > "$0.calls"\n'
-            '[ "$n" -lt 2 ] && exit 0\n'
-            "exit 1\n", encoding="utf-8")
-        (fake / "sourcery").chmod(0o755)
+            'for a in "$@"; do [ "$a" = cat-file ] && exit 128; done\n'
+            f'exec "{real_git}" "$@"\n', encoding="utf-8")
+        (fake / "git").chmod(0o755)
         env = _run_env()
         env["PATH"] = f"{fake}:{env['PATH']}"
         env["TMPDIR"] = str(private_tmp)  # 泄漏断言隔离，见 conftest private_tmp
         before = (set(glob.glob(f"{private_tmp}/.factory-stage.*"))
                   | set(glob.glob(f"{private_tmp}/.factory-dist.*")))
         proc = self._run(dn, str(up), "--apply", "--anchor", "main", env=env)
-        assert proc.returncode == 1, "追平后闸返回 1 → 拦截退出"
-        assert "Sourcery 回归闸拦截" in proc.stderr
+        assert proc.returncode == 2, "上游 blob 拉取失败 → 中途退出 exit 2"
+        assert "上游 blob 拉取失败" in proc.stderr
         after = (set(glob.glob(f"{private_tmp}/.factory-stage.*"))
                  | set(glob.glob(f"{private_tmp}/.factory-dist.*")))
         assert after - before == set(), "中途退出不得泄漏暂存文件（评论 3）"
+        assert not list((dn / ".factory").rglob("*.factory-new.*")), "tmp+mv 中转文件不得残留"
 
 class TestPR120ReviewRegressions:
     """PR #120 审查评论回归：mktemp 暂存泄漏——trap 晚于首个 mktemp。"""

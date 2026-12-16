@@ -204,8 +204,8 @@ while read -r src dst; do
 done < <(list_face local)
 
 # ── ④ lefthook.yml job 幂等注入（pre-push mutation-gate + pre-commit comment-gate + post-merge comment-sync; 检测/注入均限定对应 hook 段） ──
-# run 链语义: awesome-factory 删除防护契约——纯删除推送 exit 0 短路跳过门禁(sourcery/
-# coderabbit job 同款既定语义), 正常推送/读取异常 exit 1 门禁照跑, 故 || 链在正常推送
+# run 链语义: awesome-factory 删除防护契约——纯删除推送 exit 0 短路跳过门禁(coderabbit
+# job 同款既定语义), 正常推送/读取异常 exit 1 门禁照跑, 故 || 链在正常推送
 # 必然落 mutation-gate; 不用 {push_files}: 新分支首推无 @{push} 引用时 lefthook 展开
 # 即失败绑架首推, 且 mutation-gate.sh 自算 diff 基线无需文件清单实参
 # ⚠️ 组装者警示（gtsp-wop-portal 2026-11-01 实证）: 本注入块门禁逻辑自洽——

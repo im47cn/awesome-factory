@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CodeRabbit pre-push 建议性评审闸（awesome-factory tools/git 分发，由 lefthook 调用）
-# opt-in 门禁：仅当仓库根存在 .coderabbit.yaml（主动声明，同 sourcery-gate 的 .sourcery.yaml 模式）才启用。
+# opt-in 门禁：仅当仓库根存在 .coderabbit.yaml（主动声明）才启用。
 # 建议性而非硬闸的依据：① LLM 评审分钟级延迟（官方文档 7-30 分钟，--light 更快）；② review 退出码语义
 # 未文档化（官方仅 doctor/config validate 文档化退出码；认证失败实测 exit 1，见下），findings 与失败
 # 无可靠区分——硬闸须解析 --agent JSON 流，超出 bash 闸复杂度预算。评审后台运行、结果落盘日志，

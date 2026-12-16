@@ -199,6 +199,49 @@ PYEOF
   fi
 done
 
+# 仿真下线前的模板（含 sourcery-gate job，即下游现网旧 lefthook.yml 形态）+ 一件仓自有 job
+# （令迁移计划非空，渲染阶段执行——只测计划阶段会漏掉渲染侧过滤）
+mk_retired_yml() { # $1=输出路径
+  python3 - "$TPL" "$1" <<'PYEOF'
+import sys
+old = open(sys.argv[1]).read().splitlines()
+i = next(n for n, l in enumerate(old) if l.startswith("    # CodeRabbit"))
+old[i:i] = ["    custom-gate:", "      run: bash .lefthook/custom-gate.sh {push_files}",
+            "    sourcery-gate:", "      use_stdin: true",
+            "      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/sourcery-gate.sh {push_files}"]
+open(sys.argv[2], "w").write("\n".join(old) + "\n")
+PYEOF
+}
+
+echo "── T10 已下线分发件：--check 检出、--update 清理、退役 job 不迁入 local ──"
+T10_T="$S/t10"; mkdir -p "$T10_T/.lefthook"
+mk_retired_yml "$T10_T/lefthook.yml"
+echo "# 旧装残留" > "$T10_T/.lefthook/sourcery-gate.sh"
+HOME="$S/home" PATH="$STUB:$PATH" bash "$INSTALL" --check "$T10_T" >"$T10_T/.cout" 2>&1; R=$?
+[ "$R" != "0" ] && grep -q "遗留  .lefthook/sourcery-gate.sh" "$T10_T/.cout" \
+  && pass "T10 --check 检出下线分发件（计漂移）" || fail "T10 --check 未检出遗留（rc=$R）"
+run_update "$T10_T"; need "T10 --update rc=0" $?
+[ ! -e "$T10_T/.lefthook/sourcery-gate.sh" ] && pass "T10 旧装 sourcery-gate.sh 已清理" || fail "T10 sourcery-gate.sh 残留"
+grep -q "已清理下线分发件" "$T10_T/.out" && pass "T10 报告清理" || fail "T10 缺清理报告"
+if grep -q "sourcery-gate" "$T10_T/lefthook.yml" "$T10_T/.lefthook/lefthook-local.yml" 2>/dev/null; then
+  fail "T10 退役 job 经 lefthook 配置复活"
+else
+  pass "T10 退役 job 不迁入 local"
+fi
+grep -q "custom-gate" "$T10_T/.lefthook/lefthook-local.yml" && pass "T10 同批仓自有 job 照迁" || fail "T10 仓自有 job 丢失"
+grep -q "已下线上游模板 job，不迁移" "$T10_T/.out" && pass "T10 报告退役 job 去向" || fail "T10 缺退役报告"
+HOME="$S/home" PATH="$STUB:$PATH" bash "$INSTALL" --check "$T10_T" >"$T10_T/.cout2" 2>&1
+need "T10 清理后 --check rc=0" $?
+
+echo "── T11 install 拒绝覆盖旧 yml：仍被引用的旧件保留点名 ──"
+T11_T="$S/t11"; mkdir -p "$T11_T/.lefthook"
+mk_retired_yml "$T11_T/lefthook.yml"
+echo "# 旧装残留" > "$T11_T/.lefthook/sourcery-gate.sh"
+HOME="$S/home" PATH="$STUB:$PATH" bash "$INSTALL" "$T11_T" </dev/null >"$T11_T/.out" 2>&1
+need "T11 install rc=0" $?
+[ -f "$T11_T/.lefthook/sourcery-gate.sh" ] && pass "T11 仍被引用 → 旧件保留" || fail "T11 旧件被误删（push 会断）"
+grep -q "保留 .lefthook/sourcery-gate.sh" "$T11_T/.out" && pass "T11 保留点名" || fail "T11 缺保留点名"
+
 echo
 echo "═══ install 再注入自测: ok=$ok bad=$bad ═══"
 [ "$bad" -eq 0 ] || exit 1

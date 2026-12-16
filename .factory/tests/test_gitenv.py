@@ -1,7 +1,7 @@
 """git_env 密闭面契约测试（issue #109：宿主环境渗漏两陷阱）。
 
 缺陷→测试映射：
-- #109 陷阱①（宿主 PATH 可见 sourcery → 夹具网络闸挂起/超时）
+- #109 陷阱①（宿主 PATH 可见私有工具 → 夹具脚本真出网挂起/超时）
   → test_path_whitelisted_to_anchor_dirs
 - #109 陷阱②（宿主全局 gpgsign=true → 夹具 commit rc=128）
   → test_git_config_sealed_to_dev_null
@@ -35,11 +35,6 @@ def test_path_whitelisted_to_anchor_dirs():
     # 锚定工具在密闭 PATH 下仍可解析（测试链不断链）
     for tool in ("python3", "git", "bash"):
         assert shutil.which(tool, path=env["PATH"]) is not None
-    # 陷阱①实证：sourcery 若在宿主 PATH 可见且不在白名单目录，
-    # 密闭后必须不可见（夹具闸 command -v 跳过 → 零出网）
-    sr_host = shutil.which("sourcery")
-    if sr_host and os.path.dirname(sr_host) not in allowed:
-        assert shutil.which("sourcery", path=env["PATH"]) is None
 
 
 def test_host_path_excluded(tmp_path, monkeypatch):
