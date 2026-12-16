@@ -157,15 +157,31 @@ done
 # 下用户拒绝覆盖旧 lefthook.yml 时该文件仍被 pre-push 调用，删了 push 即断
 for retired in "${RETIRED[@]}"; do
   [ -f "$TARGET/$retired" ] || continue
+  # 路径任一已存组件是符号链接即拒绝删除（与 gates-install.sh guard_dest 同规）：防
+  # .lefthook → 仓外软链劫持安装器沿链删仓外文件
+  cur="$TARGET"; linked=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    cur="$cur/$c"
+    [ -L "$cur" ] && linked=1
+  done < <(printf '%s\n' "$retired" | tr '/' '\n')
+  if [ "$linked" = 1 ]; then
+    echo "⚠ 保留 ${retired}（路径含符号链接，拒绝沿链删除——改为仓内实体路径后重跑清理）"
+    continue
+  fi
   referenced=0
   for yml in "$TARGET/lefthook.yml" "$TARGET/.lefthook/lefthook-local.yml"; do
-    if [ -f "$yml" ] && grep -qF "$(basename "$retired")" "$yml"; then referenced=1; fi
+    [ -f "$yml" ] || continue
+    # rc 0=仍引用 1=无引用 ≥2=配置无法读取——按仍引用处理（fail-closed：删了 push 即断）。
+    # 只看非整行注释：行首 # 的注释行提到不算引用
+    rc=0; grep -qE "^[[:space:]]*[^[:space:]#].*${retired##*/}" "$yml" || rc=$?
+    [ "$rc" -eq 1 ] || referenced=1
   done
   if [ "$referenced" = 0 ]; then
     rm "$TARGET/$retired"
     echo "✔ 已清理下线分发件 ${retired}"
   else
-    echo "⚠ 保留 ${retired}（lefthook 配置仍引用——覆盖 lefthook.yml 或移除该引用后重跑清理）"
+    echo "⚠ 保留 ${retired}（lefthook 配置仍引用或无法读取——覆盖 lefthook.yml 或移除该引用后重跑清理）"
   fi
 done
 

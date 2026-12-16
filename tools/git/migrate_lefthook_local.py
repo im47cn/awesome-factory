@@ -12,8 +12,9 @@
   同名键不迁移（迁了也是死键）
 - gates-install 注入的 mutation-gate / comment-gate / comment-sync 不迁移
   （它们由 install.sh §4b 重注入，保持与 GATES_WAS_INSTALLED 探测同一三件套）
-- 已下线的上游模板 job（RETIRED_JOBS）不迁移：旧 lefthook.yml 里是上游模板旧版
-  分发的副本，不是仓自有命令——迁入 local 会让已下线门禁经深合并继续生效
+- 已下线的上游模板 job（RETIRED_JOBS，按 hook + job 名）不迁移：旧 lefthook.yml 里是上游
+  模板旧版分发的副本，不是仓自有命令——迁入 local 会让已下线门禁经深合并继续生效；
+  其他 hook 下的同名 job 是仓自有命令，照常迁移
 
 退出码：0 成功或无事可做；1 结构守卫失败（调用方必须中止覆盖，原文件未动）。
 守卫：tab 缩进、多行块标量（|/>）、无法归类的行——本仓无 YAML 库，解析按缩进逐行归类，
@@ -29,7 +30,7 @@ import re
 import sys
 
 GATES_JOBS = ("mutation-gate", "comment-gate", "comment-sync")
-RETIRED_JOBS = ("sourcery-gate",)
+RETIRED_JOBS = (("pre-push", "sourcery-gate"),)
 HOOK_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):\s*$")
 SCALAR_RE = re.compile(r"^  ([A-Za-z][A-Za-z0-9_-]*):")
 JOB_RE = re.compile(r"^    ([A-Za-z][A-Za-z0-9_-]*):")
@@ -219,10 +220,10 @@ def main():
             if jn in GATES_JOBS:
                 report.append("  ↳ %s.%s 为 gates 注入件，留待 install.sh 重注入" % (h.name, jn))
                 continue
-            if jn in RETIRED_JOBS:
+            key = (h.name, jn)
+            if key in RETIRED_JOBS:
                 report.append("  ↳ %s.%s 为已下线上游模板 job，不迁移（覆盖后移除）" % (h.name, jn))
                 continue
-            key = (h.name, jn)
             if key in tpl_jobs:
                 if bodynorm(lines) != bodynorm(tpl_jobs[key]) and key not in existing:
                     report.append("  ⚠ %s.%s 与上游同名不同体，不迁移（覆盖后以上游版本生效；"
@@ -267,7 +268,7 @@ def main():
     for h in old_hooks:
         for jn, lines in h.jobs:
             key = (h.name, jn)
-            if key not in tpl_jobs and jn not in GATES_JOBS and jn not in RETIRED_JOBS \
+            if key not in tpl_jobs and jn not in GATES_JOBS and key not in RETIRED_JOBS \
                     and key not in existing:
                 hook_slot(h.name)["jobs"].append((jn, lines))
         if h.name in plan_scalars:
