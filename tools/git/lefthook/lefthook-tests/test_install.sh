@@ -199,6 +199,114 @@ PYEOF
   fi
 done
 
+# 仿真下线前的模板（含 sourcery-gate job，即下游现网旧 lefthook.yml 形态）+ 一件仓自有 job
+# （令迁移计划非空，渲染阶段执行——只测计划阶段会漏掉渲染侧过滤）
+mk_retired_yml() { # $1=输出路径
+  python3 - "$TPL" "$1" <<'PYEOF'
+import sys
+old = open(sys.argv[1]).read().splitlines()
+i = next(n for n, l in enumerate(old) if l.startswith("    # CodeRabbit"))
+old[i:i] = ["    custom-gate:", "      run: bash .lefthook/custom-gate.sh {push_files}",
+            "    sourcery-gate:", "      use_stdin: true",
+            "      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/sourcery-gate.sh {push_files}"]
+open(sys.argv[2], "w").write("\n".join(old) + "\n")
+PYEOF
+}
+
+echo "── T10 已下线分发件：--update 清理、退役 job 不迁入 local、旧装残留单独构成漂移 ──"
+T10_T="$S/t10"; mkdir -p "$T10_T/.lefthook"
+mk_retired_yml "$T10_T/lefthook.yml"
+echo "# 旧装残留" > "$T10_T/.lefthook/sourcery-gate.sh"
+run_update "$T10_T"; need "T10 --update rc=0" $?
+[ ! -e "$T10_T/.lefthook/sourcery-gate.sh" ] && pass "T10 旧装 sourcery-gate.sh 已清理" || fail "T10 sourcery-gate.sh 残留"
+grep -q "已清理下线分发件" "$T10_T/.out" && pass "T10 报告清理" || fail "T10 缺清理报告"
+if grep -q "sourcery-gate" "$T10_T/lefthook.yml" "$T10_T/.lefthook/lefthook-local.yml" 2>/dev/null; then
+  fail "T10 退役 job 经 lefthook 配置复活"
+else
+  pass "T10 退役 job 不迁入 local"
+fi
+grep -q "custom-gate" "$T10_T/.lefthook/lefthook-local.yml" && pass "T10 同批仓自有 job 照迁" || fail "T10 仓自有 job 丢失"
+grep -q "已下线上游模板 job，不迁移" "$T10_T/.out" && pass "T10 报告退役 job 去向" || fail "T10 缺退役报告"
+HOME="$S/home" PATH="$STUB:$PATH" bash "$INSTALL" --check "$T10_T" >"$T10_T/.cout2" 2>&1
+need "T10 清理后 --check rc=0" $?
+# 分发件已一致后单独回放旧装残留：仅它一件即构成漂移（更新前的目标本就缺分发件，
+# 那时的非零 rc 证明不了旧装残留自身计入漂移）
+echo "# 旧装残留" > "$T10_T/.lefthook/sourcery-gate.sh"
+HOME="$S/home" PATH="$STUB:$PATH" bash "$INSTALL" --check "$T10_T" >"$T10_T/.cout3" 2>&1; R=$?
+[ "$R" = "1" ] && grep -q "遗留  .lefthook/sourcery-gate.sh" "$T10_T/.cout3" \
+  && pass "T10 旧装残留单独构成漂移：--check rc=1 且报遗留" || fail "T10 --check 未按旧装残留报漂移（rc=${R}）"
+
+echo "── T11 install 拒绝覆盖旧 yml：仍被引用的旧件保留点名 ──"
+T11_T="$S/t11"; mkdir -p "$T11_T/.lefthook"
+mk_retired_yml "$T11_T/lefthook.yml"
+echo "# 旧装残留" > "$T11_T/.lefthook/sourcery-gate.sh"
+HOME="$S/home" PATH="$STUB:$PATH" bash "$INSTALL" "$T11_T" </dev/null >"$T11_T/.out" 2>&1
+need "T11 install rc=0" $?
+[ -f "$T11_T/.lefthook/sourcery-gate.sh" ] && pass "T11 仍被引用 → 旧件保留" || fail "T11 旧件被误删（push 会断）"
+grep -q "保留 .lefthook/sourcery-gate.sh" "$T11_T/.out" && pass "T11 保留点名" || fail "T11 缺保留点名"
+
+echo "── T12 退役判定按 hook + job 名：其他 hook 下的同名仓自有 job 照迁 ──"
+T12_T="$S/t12"; mkdir -p "$T12_T/.lefthook"
+mk_retired_yml "$T12_T/lefthook.yml"
+# 往既有 pre-commit 段追加一件同名仓自有 job（pre-push 之外）
+python3 - "$T12_T/lefthook.yml" <<'PYEOF'
+import sys
+p = sys.argv[1]
+ls = open(p).read().splitlines()
+i = ls.index("pre-push:")
+ls[i:i] = ["    sourcery-gate:", "      run: bash .lefthook/custom-check.sh"]
+open(p, "w").write("\n".join(ls) + "\n")
+PYEOF
+echo "# 旧装残留" > "$T12_T/.lefthook/sourcery-gate.sh"
+run_update "$T12_T"; need "T12 --update rc=0" $?
+JOBS=$(python3 - "$T12_T/.lefthook/lefthook-local.yml" <<'PYEOF'
+import re, sys
+hook, out = None, []
+for ln in open(sys.argv[1]):
+    if not ln.startswith(" ") and ln.rstrip().endswith(":"):
+        hook = ln.strip()[:-1]
+    m = re.match(r"^    ([A-Za-z0-9_-]+):", ln)
+    if m:
+        out.append(hook + "." + m.group(1))
+print(" ".join(sorted(out)))
+PYEOF
+)
+[ "$JOBS" = "pre-commit.sourcery-gate pre-push.custom-gate" ] \
+  && pass "T12 pre-push.sourcery-gate 退役、pre-commit.sourcery-gate 照迁" || fail "T12 local jobs=$JOBS"
+[ ! -e "$T12_T/.lefthook/sourcery-gate.sh" ] && pass "T12 旧装 sourcery-gate.sh 已清理" || fail "T12 sourcery-gate.sh 残留"
+
+echo "── T13 配置无法读取：按仍引用处理（fail-closed）──"
+T13_T="$S/t13"; mkdir -p "$T13_T/.lefthook"
+mk_retired_yml "$T13_T/lefthook.yml"
+echo "# 旧装残留" > "$T13_T/.lefthook/sourcery-gate.sh"
+chmod 000 "$T13_T/lefthook.yml"
+HOME="$S/home" PATH="$STUB:$PATH" bash "$INSTALL" "$T13_T" </dev/null >"$T13_T/.out" 2>&1; R=$?
+chmod 644 "$T13_T/lefthook.yml"
+if [ "$(id -u)" = "0" ]; then
+  echo "（跳过 T13：root 下 chmod 000 不生效）"
+else
+  need "T13 install rc=0" $R
+  [ -f "$T13_T/.lefthook/sourcery-gate.sh" ] && pass "T13 配置不可读 → 旧件保留" || fail "T13 配置不可读仍删旧件（push 会断）"
+  grep -q "无法读取" "$T13_T/.out" && pass "T13 保留点名含无法读取" || fail "T13 缺无法读取提示"
+fi
+
+echo "── T14 仅整行注释提到旧件：不算引用，照常清理 ──"
+T14_T="$S/t14"; mkdir -p "$T14_T/.lefthook"
+cp "$TPL" "$T14_T/lefthook.yml"
+printf '# 已有 local\npre-push:\n  commands:\n    # sourcery-gate.sh 已下线，勿再调用\n    sca-gate:\n      run: bash .lefthook/sca-gate.sh {push_files}\n' \
+  > "$T14_T/.lefthook/lefthook-local.yml"
+echo "# 旧装残留" > "$T14_T/.lefthook/sourcery-gate.sh"
+run_update "$T14_T"; need "T14 --update rc=0" $?
+[ ! -e "$T14_T/.lefthook/sourcery-gate.sh" ] && pass "T14 整行注释提及不拦清理" || fail "T14 注释提及被当成引用，旧件残留"
+
+echo "── T15 .lefthook 是符号链接：拒绝沿链删除，仓外旧件原样 ──"
+T15_T="$S/t15"; T15_OUT="$S/t15-out"; mkdir -p "$T15_T" "$T15_OUT"
+echo "# 仓外旧装残留" > "$T15_OUT/sourcery-gate.sh"
+ln -s "$T15_OUT" "$T15_T/.lefthook"
+run_update "$T15_T"; need "T15 --update rc=0" $?
+[ -f "$T15_OUT/sourcery-gate.sh" ] && pass "T15 仓外旧件未被删" || fail "T15 沿软链删了仓外文件"
+grep -q "符号链接" "$T15_T/.out" && pass "T15 报告拒绝沿链删除" || fail "T15 缺软链拒绝提示"
+
 echo
 echo "═══ install 再注入自测: ok=$ok bad=$bad ═══"
 [ "$bad" -eq 0 ] || exit 1

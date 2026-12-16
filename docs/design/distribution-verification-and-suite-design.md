@@ -62,7 +62,7 @@
 ### 1.4 install.sh 调用证据
 
 - 引用实证:仅 gtsp 两仓——`lefthook.yml` 头注释「由 awesome-rules tools/git/install.sh 分发」「团队成员激活:跑一次 install.sh」+ `.lefthook/commitmsg-check.sh` 提示文案;GitHub 8 仓 `git grep install.sh` 零命中。
-- 变更节奏:8-17 → 9-01 共 8 commits,最近三次均伴随新 hook 面分发(sourcery-review-gate 8-31、mutation-gate/docstring 门 9-01)。
+- 变更节奏:8-17 → 9-01 共 8 commits,最近三次均伴随新 hook 面分发(mutation-gate/docstring 门 9-01)。
 - 结论:install.sh 的活跃消费面是 **Codeup 两仓的 git 工具链激活通道**(commitlint/lefthook/versionrc),GitHub SDK 仓不走它;分发入口分裂(中心推送 .factory vs 手工 install.sh)是现状事实。
 
 ### 1.5 factory-local.json 适配成本
@@ -133,9 +133,9 @@
 
 ### 2.5 CI gate 模板注入方案
 
-现状:GitHub 8 仓 workflows 全部含 ubuntu-latest 且零调用 .factory;gate(sourcery-review-gate.yml 等)是各仓手写副本。方案:
+现状:GitHub 8 仓 workflows 全部含 ubuntu-latest 且零调用 .factory;gate 是各仓手写副本。方案:
 
-- 上游新增 `templates/ci/` workflow 模板(sourcery-gate / mutation-gate / docstring-gate / sync-drift-gate),模板内**只调用纯 python3 与 POSIX bash 脚本**(guard.py、factory_lib.py 均可跨平台),**禁止调用 cron-dispatch.sh / downstream-check.sh**(shlock 依赖,见 2.6)。
+- 上游新增 `templates/ci/` workflow 模板(mutation-gate / docstring-gate / sync-drift-gate),模板内**只调用纯 python3 与 POSIX bash 脚本**(guard.py、factory_lib.py 均可跨平台),**禁止调用 cron-dispatch.sh / downstream-check.sh**(shlock 依赖,见 2.6)。
 - 注入通道:并入 `tools/git/install.sh --update` 现有刷新机制(它已有「不碰非本工具 hook」的边界语义),新增 `--ci` 增量面;不另造第二分发入口(1.4 节的入口分裂教训)。
 - sync-drift-gate(新):PR 检查 `.factory` full 面 vs `intent/adopt.md` 声明锚点的一致性,漂移未登记 sync-debt.md 则红——把「滞后」从巡检发现提前到 PR 拦截。
 - 试点顺序:先注入 go-sdk(=锚 47/47,0 噪声),再 dotnet,验证模板无环境假设后铺开。

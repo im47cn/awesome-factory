@@ -28,7 +28,7 @@ bash /path/to/awesome-factory/tools/git/install.sh .
 `install.sh` 会：
 
 1. 检测 node / npm（需 node ≥ 16）
-2. 拷贝全部分发件到项目（**入库共享给全团队**）：`commitlint.config.cjs` + `.versionrc.cjs` + `lefthook.yml` + `.lefthook/{coverage,commitmsg-check,run-tests,pre-push-delete-guard,spec-check,sourcery-gate,coderabbit-gate}.sh` + `.lefthook/spec_check.py`（清单与 `install.sh` 内置 `DIST` 单源对应，可用 `--check` 巡检漂移；`.cjs` 命名兼容 ESM 项目，issue #131）；`commit-template.txt` → `~/.gitmessage`（全局 commit 模板）；`mutation-gate.sh` 已迁出至 awesome-factory `tools/git/gates/`（TS StrykerJS 快速档 + Java PIT 契约，经 `gates-install.sh` 门禁专用分发面接入）
+2. 拷贝全部分发件到项目（**入库共享给全团队**）：`commitlint.config.cjs` + `.versionrc.cjs` + `lefthook.yml` + `.lefthook/{coverage,commitmsg-check,run-tests,pre-push-delete-guard,spec-check,coderabbit-gate}.sh` + `.lefthook/spec_check.py`（清单与 `install.sh` 内置 `DIST` 单源对应，可用 `--check` 巡检漂移；`.cjs` 命名兼容 ESM 项目，issue #131）；`commit-template.txt` → `~/.gitmessage`（全局 commit 模板）；`mutation-gate.sh` 已迁出至 awesome-factory `tools/git/gates/`（TS StrykerJS 快速档 + Java PIT 契约，经 `gates-install.sh` 门禁专用分发面接入）
 3. **全局**安装工具（`@commitlint/cli`、`@commitlint/config-conventional`、`commit-and-tag-version`、`lefthook`，检测已装则跳过）
 4. 执行 `lefthook install` 写入 hook shim（读项目内 `lefthook.yml`，调全局 commitlint）
 5. 在 `package.json` 注入 `release` / `release:dry` 脚本（调全局 commit-and-tag-version）
@@ -44,8 +44,8 @@ bash /path/to/awesome-factory/tools/git/install.sh --update /path/to/业务项�
 
 `--update` 与首次安装的区别：
 
-- 配置文件（`commitlint.config.cjs` / `.versionrc.cjs` / `lefthook.yml` / `.lefthook/*.sh` + `.lefthook/spec_check.py`）与 commit 模板：**无条件覆盖**（首次安装遇已存在会询问）；旧版 `.js` 分发名与上游 `.cjs` 字节一致时自动删除迁移，被业务改写则保留点名（issue #131）
-- **仓自有命令再注入**（2026-12-06 起）：覆盖 `lefthook.yml` 前，模板外仓自有 job（如 eslint / stylelint / typecheck / sca-gate 等）自动迁入 `.lefthook/lefthook-local.yml`（逐条点名，文件入库共享给全团队）；与上游模板同名但内容不同的 job **不迁移**（`extends` 同名合并以 local 文件胜出，迁入会永久遮蔽上游演进），只大声告警。mutation-gate / comment-gate / comment-sync 三件由 gates 注入面维护，不参与迁移（覆盖后自动重注入）
+- 配置文件（`commitlint.config.cjs` / `.versionrc.cjs` / `lefthook.yml` / `.lefthook/*.sh` + `.lefthook/spec_check.py`）与 commit 模板：**无条件覆盖**（首次安装遇已存在会询问）；旧版 `.js` 分发名与上游 `.cjs` 字节一致时自动删除迁移，被业务改写则保留点名（issue #131）；已下线分发件（`install.sh` 的 `RETIRED` 清单）清理旧装残留——目标 `lefthook.yml` / `lefthook-local.yml` 不再引用才删，仍引用或无法读取则保留点名（删了 pre-push 即断），路径含符号链接拒绝沿链删除，`--check` 检出即报「遗留」
+- **仓自有命令再注入**（2026-12-06 起）：覆盖 `lefthook.yml` 前，模板外仓自有 job（如 eslint / stylelint / typecheck / sca-gate 等）自动迁入 `.lefthook/lefthook-local.yml`（逐条点名，文件入库共享给全团队）；与上游模板同名但内容不同的 job **不迁移**（`extends` 同名合并以 local 文件胜出，迁入会永久遮蔽上游演进），只大声告警。mutation-gate / comment-gate / comment-sync 三件由 gates 注入面维护，不参与迁移（覆盖后自动重注入）；已下线的上游模板 job（`migrate_lefthook_local.py` 的 `RETIRED_JOBS`，按 hook + job 名，如 `pre-push.sourcery-gate`）不迁移——它是旧模板分发的副本而非仓自有命令，迁入 local 会让已下线门禁继续生效；其他 hook 下的同名 job 是仓自有命令，照迁
 - hook：自动清理本工具旧版直写的 `commit-msg` 后重跑 `lefthook install`；非本工具、非 lefthook 生成的 hook **一律跳过**，`core.hooksPath` 被 husky 等接管时同样跳过，避免破坏既有方案
 - 全局工具、`package.json` scripts：与首次相同（检测补装 / 幂等注入）
 
@@ -124,7 +124,7 @@ npm run release       # 正式执行：bump 版本 + 更新 CHANGELOG.md + 打 t
 - `.lefthook/run-tests.sh` —— pre-push 项目自定义测试入口壳：项目有 `scripts/pre-push-tests.sh` 则执行（非零退出阻断 push），无则跳过。**`lefthook.yml` 是分发物（`--update` 会覆盖，勿手工加段）**，项目级测试/构建门禁一律写进 `scripts/pre-push-tests.sh`
 - `.versionrc.cjs` —— changelog 中文分节、emoji 前缀
 
-> **pre-push 执行模型注记（面向下游业务项目）**：`lefthook.yml` pre-push = **串行快速失败链**（`piped: true`）：命令按 `priority` 升序执行（同优先级按命令名字母序），任一检查失败 → 后续全部跳过（broken pipe），push 即被阻断。执行顺序：`tests`（priority 1）→ `coverage-full`（priority 2）→ 无 priority 的 `sourcery-gate` / `coderabbit-gate`（最末，按字母序）——**tests 先行、通过后才跑覆盖率**。
+> **pre-push 执行模型注记（面向下游业务项目）**：`lefthook.yml` pre-push = **串行快速失败链**（`piped: true`）：命令按 `priority` 升序执行（同优先级按命令名字母序），任一检查失败 → 后续全部跳过（broken pipe），push 即被阻断。执行顺序：`tests`（priority 1）→ `coverage-full`（priority 2）→ 无 priority 的 `coderabbit-gate`（最末）——**tests 先行、通过后才跑覆盖率**。
 > 纯删除 push（`git push <remote> --delete <branch>`）不触发任何门禁：`{push_files}` 实为 `git diff HEAD @{push}`，与本次推送内容无关——各命令前置 `.lefthook/pre-push-delete-guard.sh`，所有行 local SHA 全零即纯删除，短路该门禁；守卫缺失/异常 fail-open，门禁照常执行。手动 `lefthook run pre-push` 须以 `</dev/null` 结尾（`use_stdin: true` 急切捕获 stdin，TTY 下阻塞等 EOF；真实 push 由 git 关闭管道，无此问题）。
 > 根或 `backend/` 有 `pyproject.toml` 的项目，coverage-full 在推送含 `.py` 变更、基线可解析且装了 `pytest`/`pytest-cov` 时才真跑 `pytest --cov`——因链串行，tests 与 coverage-full 不会并发（旧「并发注记」所述 TMPDIR glob 差集竞态在此模型下不存在，下游无需前缀隔离）。
 > awesome-factory 本仓无 `pyproject.toml`（`package.json` 亦未声明 vitest），coverage-full 恒休眠，不受影响。

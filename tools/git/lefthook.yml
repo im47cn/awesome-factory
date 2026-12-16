@@ -31,7 +31,7 @@ pre-push:
   # 2026-09-05 决策（@_user_1）: 先跑测试、通过后再跑覆盖率——lefthook 串行执行按
   # 命令名字母序（priority 0/缺省=最后），tests 与 coverage-full 均跑全量 pytest
   # （含 pyproject.toml 的仓 coverage-full 跑 pytest --cov），须 tests 先行；piped 链:
-  # tests 失败 → coverage-full 不跑。sourcery/coderabbit 无依赖走 tier 0。
+  # tests 失败 → coverage-full 不跑。coderabbit 无依赖走 tier 0。
   # 纯删除 push（git push <remote> --delete <branch>）不触发任何门禁：{push_files} 实为
   # git diff HEAD @{push}（lefthook internal/git/repo.go PushFiles），与本次推送内容无关，
   # 删远程分支时若本地同名分支领先会误触发全部门禁。各命令前置 pre-push-delete-guard.sh
@@ -51,10 +51,6 @@ pre-push:
       priority: 2
       use_stdin: true
       run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/coverage.sh full {push_files}
-    # Sourcery 硬闸: 仓库 opt-in（.sourcery.yaml 存在）才启用，支持语言（CLI 实测 py/ts/js）push 前 review --check
-    sourcery-gate:
-      use_stdin: true
-      run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/sourcery-gate.sh {push_files}
     # CodeRabbit 建议性评审: 仓库 opt-in（.coderabbit.yaml 存在）才启用，push 时后台 --light 评审已提交变更（异步不阻塞、不拦 push）
     coderabbit-gate:
       use_stdin: true

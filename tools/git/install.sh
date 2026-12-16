@@ -42,11 +42,12 @@ DIST=(
   "lefthook/commitmsg-check.sh:.lefthook/commitmsg-check.sh"
   "lefthook/run-tests.sh:.lefthook/run-tests.sh"
   "lefthook/spec-check.sh:.lefthook/spec-check.sh"
-  "lefthook/sourcery-gate.sh:.lefthook/sourcery-gate.sh"
   "lefthook/coderabbit-gate.sh:.lefthook/coderabbit-gate.sh"
   "lefthook/pre-push-delete-guard.sh:.lefthook/pre-push-delete-guard.sh"
   "../spec_check.py:.lefthook/spec_check.py"
 )
+# 已下线分发件（上游停止分发）：install/update 清理旧装残留，--check 检出即漂移
+RETIRED=(".lefthook/sourcery-gate.sh")
 
 # 变量后紧跟全角字符须用 ${} 界定，否则 bash 在部分 locale 下会把多字节字符误并入变量名
 echo "▸ 目标项目: ${TARGET}（模式: ${MODE}）"
@@ -79,6 +80,12 @@ if [ "$MODE" = "check" ]; then
   for legacy in commitlint.config.js .versionrc.js; do
     if [ -f "$TARGET/$legacy" ]; then
       echo "遗留  ${legacy}（旧版分发名，重跑 --update 迁移 .cjs）"
+      drift=$((drift + 1))
+    fi
+  done
+  for retired in "${RETIRED[@]}"; do
+    if [ -f "$TARGET/$retired" ]; then
+      echo "遗留  ${retired}（已下线分发件，重跑 --update 清理）"
       drift=$((drift + 1))
     fi
   done
@@ -146,6 +153,37 @@ for legacy in commitlint.config.js .versionrc.js; do
   fi
 done
 
+# 已下线分发件清理：目标 lefthook 配置（主文件 + local）不再引用才删——install 模式
+# 下用户拒绝覆盖旧 lefthook.yml 时该文件仍被 pre-push 调用，删了 push 即断
+for retired in "${RETIRED[@]}"; do
+  [ -f "$TARGET/$retired" ] || continue
+  # 路径任一已存组件是符号链接即拒绝删除（与 gates-install.sh guard_dest 同规）：防
+  # .lefthook → 仓外软链劫持安装器沿链删仓外文件
+  cur="$TARGET"; linked=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    cur="$cur/$c"
+    [ -L "$cur" ] && linked=1
+  done < <(printf '%s\n' "$retired" | tr '/' '\n')
+  if [ "$linked" = 1 ]; then
+    echo "⚠ 保留 ${retired}（路径含符号链接，拒绝沿链删除——改为仓内实体路径后重跑清理）"
+    continue
+  fi
+  referenced=0
+  for yml in "$TARGET/lefthook.yml" "$TARGET/.lefthook/lefthook-local.yml"; do
+    [ -f "$yml" ] || continue
+    # rc 0=仍引用 1=无引用 ≥2=配置无法读取——按仍引用处理（fail-closed：删了 push 即断）。
+    # 只看非整行注释：行首 # 的注释行提到不算引用
+    rc=0; grep -qE "^[[:space:]]*[^[:space:]#].*${retired##*/}" "$yml" || rc=$?
+    [ "$rc" -eq 1 ] || referenced=1
+  done
+  if [ "$referenced" = 0 ]; then
+    rm "$TARGET/$retired"
+    echo "✔ 已清理下线分发件 ${retired}"
+  else
+    echo "⚠ 保留 ${retired}（lefthook 配置仍引用或无法读取——覆盖 lefthook.yml 或移除该引用后重跑清理）"
+  fi
+done
 
 # commit 模板 → 用户主目录 ~/.gitmessage（全局，所有仓库/IDEA 一次识别）
 skip_tmpl=0

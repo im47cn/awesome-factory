@@ -127,7 +127,7 @@ fi
 # 展开逻辑在 factory_lib.py dist-manifest（2026-08-28 自此处 heredoc 下沉，
 # 铁律 4：git 子进程编排归 Python；无清单=空输出，警告走 stderr）
 DIST_FILE="$(mktemp "${TMPDIR:-/tmp}/.factory-dist.XXXXXX")"
-# EXIT trap 兜底清理：Sourcery 拒绝、git 失败等 set -e 中途退出不泄漏
+# EXIT trap 兜底清理：git 失败等 set -e 中途退出不泄漏
 # /tmp 暂存文件（PR #105 评论 3）——正常退出同样兜底，显式 rm 不再需要。
 # trap 紧随首个 mktemp 安装（PR #120 review 1）：第二个 mktemp（STAGE_FILE）
 # 失败时首个暂存不再泄漏。未达定义处的变量以 :- 防 set -u 中断 trap。
@@ -136,48 +136,6 @@ DIST_FILE="$(mktemp "${TMPDIR:-/tmp}/.factory-dist.XXXXXX")"
 trap 'rm -f "$DIST_FILE" "${STAGE_FILE:-}" "${tmp:-}"' EXIT
 STAGE_FILE="$(mktemp "${TMPDIR:-/tmp}/.factory-stage.XXXXXX")"
 python3 "$SCRIPT_DIR/factory_lib.py" dist-manifest "$UP" "$HEAD_SHA" > "$DIST_FILE"
-
-# Sourcery 回归闸（2026-08-31 事故锚：追平所取上游快照早于下游已修复版，
-# 100 个已清零 issue 整体回退，PR gate 才拦截——闸前移到追平时点）。
-# 语义与 sourcery-review-gate 同构：exit code（0=干净 1=有 issue 其余=异常）。
-# 不解析 stdout：CLI 在管道（命令替换）下精简输出、干净时零输出，
-# 人类概览（Total 表/No issues detected）仅 tty 形态存在——解析它必脆。
-# 注意：多文件入参须相对路径（绝对路径仅接受单个）；点目录不可整目录扫描。
-_sr_py_files() {
-  (cd "$REPO" && find .factory -name '*.py' -type f | sort)
-}
-_sr_clean() {  # 0=干净 1=有 issue 2=CLI 异常
-  local files rc
-  files="$(_sr_py_files | tr '\n' ' ')"
-  [ -n "$files" ] || return 0
-  # 相对路径须相对 $REPO 解析：--repo 巡检场景 cwd 是中心仓，不 cd 会
-  # 检查到错仓的 .factory（2026-09-01 foreign-cwd 测试暴露）
-  (cd "$REPO" && sourcery review --check $files) >/dev/null 2>&1
-  rc=$?
-  [ "$rc" -eq 0 ] && return 0
-  [ "$rc" -eq 1 ] && return 1
-  return 2
-}
-SR_GATE_ON=0
-if [ "$MODE" = apply ] && command -v sourcery >/dev/null 2>&1; then
-  SR_GATE_ON=1
-  # 版本口径提示（issue #104）：本地 CLI 版本与上游 CI pin 不一致时，
-  # 上游已清零的快照本地可报 issue——先排除口径差异再查真实回归。
-  # rc 区分（Sourcery 审查）：1=有 issue（才可能是版本口径差异）；
-  # ≥2=CLI 执行失败，误诊为版本漂移会误导排查
-  if _sr_clean; then
-    echo "Sourcery 回归闸基线: .factory 干净"
-  else
-    sr_status=$?
-    if [ "$sr_status" -eq 1 ]; then
-      echo "Sourcery 回归闸基线: .factory 已有 issue——先清零再追平（闸口径=PR gate）。" \
-           "若上游 CI 曾全绿：疑似本地 CLI 版本口径差异（本地 $(sourcery --version 2>/dev/null || echo '?') vs 上游 sourcery-review-gate.yml 的 pin），对齐版本后复跑再定" >&2
-    else
-      echo "Sourcery 回归闸执行失败（CLI 异常，退出码=$sr_status）——请检查本地 CLI 后重试" >&2
-    fi
-    exit 2
-  fi
-fi
 
 # 上游 mode+blob（git show 丢 mode，覆盖后须恢复执行位）
 up_tree() { git -C "$UP" ls-tree "$HEAD_SHA" -- ".factory/$1"; }
@@ -246,19 +204,6 @@ except Exception: pass' "$1" "$LOCKFILE" 2>/dev/null || true
 }
 
 if [ "$MODE" = apply ]; then
-  # 追平后 Sourcery 回归闸：.factory 必须仍清零（不写锁点，下次重跑）
-  if [ "$SR_GATE_ON" = 1 ]; then
-    rc=0; _sr_clean || rc=$?
-    case $rc in
-      0) echo "Sourcery 回归闸通过: .factory 干净" ;;
-      1) echo "Sourcery 回归闸拦截: 追平把 issue 带回 .factory（上游快照含已修复回退或新问题）" >&2
-         echo "  先在本地修复这批文件后重试追平，或走 feedback-upstream.sh 反哺上游（正道），" >&2
-         echo "  不得以静默回退换追平。定位: sourcery review --check \$(_sr_py_files | tr '\\n' ' ')" >&2
-         exit 1 ;;
-      *) echo "Sourcery 回归闸计数失败（CLI 限流/异常，fail-closed 拦截）" >&2; exit 2 ;;
-    esac
-  fi
-
   # 锁点仅在内容前进时重写（APPLIED>0 或锚点/upstream 变更）——空追平
   # 不制造 synced_at 噪音提交；落库补 upstream 字段（skip 态本地路径，
   # M2 契约）。upstream 缺失/变更也触发回填（PR #106 评论 4）：旧锁
