@@ -23,5 +23,6 @@
 | [ADR-015](./ADR-015-rejection-receipt.md) | 2026-09-20 | #207 拒绝回执缺失：标签假阴性和解 + 回执存在性断言 |
 | [ADR-016](./ADR-016-parallel-test-gate.md) | 2026-09-20 | 并行测试门工厂化（段 fan-out 下沉 factory_lib，随 full 面分发） |
 | [ADR-017](./ADR-017-dual-feedback-paradigm.md) | 2026-09-19 | 双层反馈范式自述（执行层 OODA × 治理层 PDCA） |
+| [ADR-018](./ADR-018-remove-sourcery-gate.md) | 2026-12-16 | 移除 Sourcery 门禁（三处执行点下线 + 下游旧装清理） |
 
 ADR-014 缺号：squash 合并历史事实，编号不回填。
