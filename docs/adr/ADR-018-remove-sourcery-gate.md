@@ -1,6 +1,6 @@
 # ADR-018 · 2026-12-16 · 移除 Sourcery 门禁
 
-**背景**：哥（owner）2026-12-16 决定：全仓移除 Sourcery 门禁，并一并删除 `.sourcery.yaml` 与
+**背景**：owner 2026-12-16 决定：全仓移除 Sourcery 门禁，并一并删除 `.sourcery.yaml` 与
 `sourcery-autofix` 技能；Sourcery GitHub App 由 owner 在 org 层卸载。awesome-factory 是 `.factory`
 工具链与 `tools/git` 的唯一上游真相源，门禁须先在此移除。
 
@@ -20,8 +20,8 @@
 - `tools/git/install.sh` 登记 `RETIRED` 清单：目标 lefthook 配置不再引用 `.lefthook/sourcery-gate.sh` 时
   删除旧装残留，仍引用则保留点名；`--check` 检出即报「遗留」。
 
-**下游影响**：17 个下游仓各自删除本地 Sourcery 闸文件、`.sourcery.yaml` 与 `sourcery-autofix` 技能，
-并追平 `.factory` 与 `tools/git` 分发件（`install.sh --update` 清理 `.lefthook/sourcery-gate.sh` 旧装残留）。
+**下游影响**：17 个下游仓各自删除本地 Sourcery 闸文件，并删除存在的 `.sourcery.yaml`（只有其中 10 个仓有），
+随后追平 `.factory` 与 `tools/git` 分发件；旧源 awesome-rules 不在分发链上，另行删除 `.sourcery.yaml` 与 `sourcery-autofix` 技能（该技能只住在那个仓）。
 
 **本仓事实**：无 `.sourcery.yaml`，无 `sourcery-autofix` 引用。代码注释里的「PR #N Sourcery 评论」
 评审出处标注保留；ADR-009/010/011/015 历史记录不改写。
