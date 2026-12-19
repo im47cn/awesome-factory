@@ -204,6 +204,39 @@ if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '✓'; then ok "T8a PIT 达�
 out=$(cd "$T" && MVN_RC=1 PATH="$STUB:$PATH" bash "$GATES/mutation-gate.sh" 2>&1); rc=$?
 if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q '✗'; then ok "T8b PIT 低于阈值(stub) → 失败"; else bad "T8b (rc=$rc) $out"; fi
 
+# T8c: 根 pom 即 PIT 目标(单模块仓) → 不跑 clean install(install 只会把 fat jar 写进 ~/.m2 覆盖本机
+#      其他分支快照, 对 PIT 无增益; 2026-12-19 item46); 多模块才 install —— 桩记录每次调用
+STUB2=$(mktemp -d "${TMPDIR:-/tmp}/gates-mvnlog2.XXXXXX"); DIRS+=("$STUB2")
+export MVN_LOG="$STUB2/args.log"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$MVN_LOG"\nexit "${MVN_RC:-0}"\n' > "$STUB2/mvn"; chmod +x "$STUB2/mvn"
+: > "$MVN_LOG"
+out=$(cd "$T" && MVN_RC=0 PATH="$STUB2:$PATH" bash "$GATES/mutation-gate.sh" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'mutationCoverage' "$MVN_LOG" && ! grep -q 'install' "$MVN_LOG"; then
+  ok "T8c 单模块仓: 不跑 clean install, 只跑 PIT"
+else bad "T8c (rc=$rc) $out | mvn: $(tr '\n' ' ' <"$MVN_LOG")"; fi
+# 多模块子模块 → 仍 install -am(兄弟模块 jar 供 minion)
+mkdir -p "$T/sub/src/main/java/sub"; echo 'module: sub' > "$T/sub/pom.xml"
+printf '<project>\n  <modules><module>sub</module></modules>\n  <plugin>org.pitest:pitest-maven</plugin>\n</project>\n' > "$T/pom.xml"
+printf '<project>\n  <plugin>org.pitest:pitest-maven</plugin>\n</project>\n' > "$T/sub/pom.xml"
+echo "class Sub {}" > "$T/sub/src/main/java/sub/Sub.java"
+ahead; : > "$MVN_LOG"
+out=$(cd "$T" && MVN_RC=0 PATH="$STUB2:$PATH" bash "$GATES/mutation-gate.sh" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q -- '-pl sub -am clean install' "$MVN_LOG" \
+   && grep -q -- '-pl sub org.pitest:pitest-maven:mutationCoverage' "$MVN_LOG"; then
+  ok "T8d 多模块子模块: 仍 clean install -am 后跑 PIT"
+else bad "T8d (rc=$rc) $out | mvn: $(tr '\n' ' ' <"$MVN_LOG")"; fi
+
+# T8e: PIT 预算兜底 —— 桩 sleep N 秒不返回, MUTATION_PIT_BUDGET=1 → 看门狗杀进程树, rc=1 失败(不放行)
+printf '#!/usr/bin/env bash\nif [ "${1:-}" = "org.pitest:pitest-maven:mutationCoverage" ] || printf "%%s" "$*" | grep -q mutationCoverage; then sleep 30 & wait $!; fi\nexit "${MVN_RC:-0}"\n' > "$STUB2/mvn"
+: > "$MVN_LOG"
+out=$(cd "$T" && MVN_RC=0 MUTATION_PIT_BUDGET=1 PATH="$STUB2:$PATH" bash "$GATES/mutation-gate.sh" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q '超过预算'; then ok "T8e PIT 超预算 → 杀树并按失败(不放行)"
+else bad "T8e (rc=$rc) $out"; fi
+# 非法预算 → fail-closed
+out=$(cd "$T" && MVN_RC=0 MUTATION_PIT_BUDGET=abc PATH="$STUB2:$PATH" bash "$GATES/mutation-gate.sh" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'MUTATION_PIT_BUDGET 非法'; then ok "T8f 预算非法 → fail-closed"
+else bad "T8f (rc=$rc) $out"; fi
+
 # T9: python profile → 不含 java/ts 跳过
 mkrepo; printf 'python\n' > "$T/.lefthook-profile"; echo tweak >> "$T/README.md"; ahead; run_gate
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '不含 java/ts'; then ok "T9 非 java/ts profile → 跳过"; else bad "T9 (rc=$rc) $out"; fi

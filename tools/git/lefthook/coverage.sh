@@ -233,10 +233,13 @@ if [ "$HAS_JAVA" = 1 ]; then
   jv_dirs=$(for d in . backend; do [ -f "$d/pom.xml" ] && printf '%s ' "$d"; done)
   [ -n "$jv_dirs" ] || echo "[cov] java: 跳过 (无 pom.xml)"
   for d in $jv_dirs; do
-    # mvnd (Maven Daemon) 优先，回退标准 mvn
-    if command -v mvnd >/dev/null 2>&1; then MVN=(mvnd)
+    # 标准 mvn 优先, mvnd(Maven Daemon) 只在显式 COVERAGE_MVN=mvnd 时启用:
+    # mvnd 跑长测试会中途崩(2026-12-19 gateway item46 实证 coverage-full 实际走 mvnd 失败),
+    # 且守护进程复用状态跨推送泄漏, 门禁构建须每次从干净 JVM 起
+    MVN=()
+    if [ "${COVERAGE_MVN:-mvn}" = "mvnd" ] && command -v mvnd >/dev/null 2>&1; then MVN=(mvnd)
     elif command -v mvn >/dev/null 2>&1; then MVN=(mvn)
-    else echo "[cov] $d 缺 mvn/mvnd, 跳过 java 覆盖"; continue
+    else echo "[cov] $d 缺 mvn(或 COVERAGE_MVN=mvnd 时缺 mvnd), 跳过 java 覆盖"; continue
     fi
     if [ "$MODE" = "light" ]; then
       (
