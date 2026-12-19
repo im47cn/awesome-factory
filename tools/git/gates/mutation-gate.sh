@@ -91,6 +91,33 @@ kill_tree() {
   kill "$1" 2>/dev/null
 }
 
+# ── Java PIT 预算兜底 ─────────────────────────────────────────────────────────
+# PIT 主控对 minion 是无界等待(waitToDie 轮询 isAlive, 无超时); minion 内测试夹具
+# 关闭卡死(如 Tomcat acceptor 不退, 2026-12-19 gateway item46 实证单 minion 28 分钟不结束)
+# 时 mvn 永不返回, pre-push 整门挂死。此处只做兜底: 超预算 → kill 进程树 + rc=125(失败,
+# 不放行)。根因在夹具, 兜底只保证"红不会变成永久挂"。0=关闭兜底。
+PIT_BUDGET=${MUTATION_PIT_BUDGET-1800}
+BUDGET_RC=125
+if ! printf '%s' "$PIT_BUDGET" | grep -qE '^[0-9]{1,7}$'; then
+  echo "✗ [mutation] java: MUTATION_PIT_BUDGET 非法(须为非负整数秒): '$PIT_BUDGET'"
+  exit 1
+fi
+run_with_budget() { # run_with_budget <秒> <cmd...>; 超时 → kill_tree + 返回 BUDGET_RC
+  local budget=$1; shift
+  [ "$budget" -gt 0 ] || { "$@"; return $?; }
+  local flag w_pid rc
+  flag=$(mktemp "${TMPDIR:-/tmp}/mgate-pit.XXXXXX"); [ -n "$flag" ] && rm -f "$flag"
+  "$@" &
+  local c_pid=$!
+  ( sleep "$budget" && { : > "$flag"; kill_tree "$c_pid"; } ) >/dev/null 2>&1 &
+  w_pid=$!
+  wait "$c_pid"; rc=$?
+  pkill -TERM -P "$w_pid" 2>/dev/null
+  if [ -f "$flag" ]; then wait "$w_pid" 2>/dev/null; else kill "$w_pid" 2>/dev/null; wait "$w_pid" 2>/dev/null; fi
+  if [ -f "$flag" ]; then rm -f "$flag"; return "$BUDGET_RC"; fi
+  return "$rc"
+}
+
 # ── Java 分支: PIT 红线（本地子集档 / CI 全量档） ─────────────────────────────
 if [ "$want_java" = 1 ]; then
   if [ "$CI_MODE" = 1 ]; then
@@ -170,16 +197,27 @@ if [ "$want_java" = 1 ]; then
     else
       echo "▶ [mutation] $m: PIT mutationCoverage 全量档 (阈值见 pom mutationThreshold)"
     fi
-    # 单模块跑 PIT 时 minion 从本地仓库取兄弟模块 jar —— 先静默 clean install 依赖(跳测试):
-    # clean 防增量编译陈旧 class(2026-09-06 实证: 残留产物致 lambda$new$0 假红), 变异体须基于当前源码
-    mvn -B -q ${PL[@]+"${PL[@]}"} -am clean install -DskipTests >/dev/null 2>&1 || true
+    # 多模块仓单模块跑 PIT 时 minion 从本地仓库(~/.m2)取兄弟模块 jar —— 先静默 clean install
+    # 依赖(跳测试): clean 防增量编译陈旧 class(2026-09-06 实证: 残留产物致 lambda$new$0 假红),
+    # 变异体须基于当前源码。单模块仓(根 pom 即目标)不 install: 无兄弟模块可取, install 只会把
+    # fat jar 写进 ~/.m2 覆盖本机其他分支的快照(2026-12-19 item46 实证: gateway 118MB/service-core
+    # 177MB 被覆盖), 对 PIT 毫无增益
+    if [ "$m" != "." ]; then
+      mvn -B -q "${PL[@]}" -am clean install -DskipTests >/dev/null 2>&1 || true
+    fi
     # 旧报告先删: 用"报告是否本轮生成"判定样本数, 不依赖 mtime——macOS bash 3.2 的
     # -nt 只到秒, 同秒内写完的报告会被判成陈旧; 报告缺席一律按失败处理(fail-closed)
     xml="target/pit-reports/mutations.xml"; [ "$m" != "." ] && xml="$m/target/pit-reports/mutations.xml"
     rm -f "$xml"
-    if mvn -B ${PL[@]+"${PL[@]}"} org.pitest:pitest-maven:mutationCoverage ${scope[@]+"${scope[@]}"}; then
+    if run_with_budget "$PIT_BUDGET" mvn -B ${PL[@]+"${PL[@]}"} org.pitest:pitest-maven:mutationCoverage ${scope[@]+"${scope[@]}"}; then
       echo "✓ [mutation] $m 变异分达标"
     else
+      rc=$?
+      if [ "$rc" -eq "$BUDGET_RC" ]; then
+        echo "✗ [mutation] $m PIT 超过预算 ${PIT_BUDGET}s 未结束, 按失败处理 (MUTATION_PIT_BUDGET 可调; 夹具 close() 卡死是常见根因)"
+        fail=1
+        continue
+      fi
       # 子集档的小样本豁免: 只认本轮生成的报告（读不到=执行失败, 不是"样本太小"）
       total=0
       if [ -f "$xml" ]; then

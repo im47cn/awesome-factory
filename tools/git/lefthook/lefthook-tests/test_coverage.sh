@@ -47,7 +47,7 @@ printf '%s\n' '<report name="t">' \
   '<counter type="BRANCH" missed="64" covered="3117"/>' \
   '</report>' > target/site/jacoco/jacoco.xml
 EOF
-  cp "$T/stubs/mvn" "$T/stubs/mvnd"   # coverage.sh 优先探测 mvnd, 不桩会跑真构建
+  cp "$T/stubs/mvn" "$T/stubs/mvnd"   # T23 反证用: mvnd 在 PATH 上也不得被门禁选中
   # 桩 diff-cover: 脚本内 dc() 优先找 PATH 的 diff-cover 本尊; 静默 rc=0 隔离出全量红线被测面
   printf '#!/bin/bash\nexit 0\n' > "$T/stubs/diff-cover"
   chmod +x "$T/stubs/mvn" "$T/stubs/mvnd" "$T/stubs/diff-cover"
@@ -238,6 +238,27 @@ git -C "$T" add sub
 git -C "$T" -c commit.gpgsign=false commit -qm tests
 rm -rf "$T/sub/src/test"
 expect "T17 HEAD 有测试但工作区删了: 脏树不放行" 1 '不能按无测试放行'
+
+# T23: PATH 上同时有 mvn 与 mvnd → 门禁必须走标准 mvn(mvnd 跑长测试会中途崩, 2026-12-19 item46);
+#      显式 COVERAGE_MVN=mvnd 才切 mvnd。桩记录的 "$*" 不含 argv[0], 故让 mvnd 桩多写一行标记判定
+mkrepo   # 全新仓, 不背 T17 的脏树状态
+printf '#!/bin/bash\necho MVND-CALLED >> "${COV_STUB_ARGS:-/dev/null}"\nexec "$(dirname "$0")/mvn" "$@"\n' > "$T/stubs/mvnd"
+: > "$T.args"
+OUT=$(cd "$T" && env PATH="$T/stubs:$PATH" COV_STUB_ARGS="$T.args" bash "$COV" full 2>&1); RC=$?
+# 不看 rc(该新仓无预算文件, 分支红线本就拦): 只看调的是不是 mvn 而不是 mvnd
+if ! grep -q 'MVND-CALLED' "$T.args" && grep -q -- '-Dmaven.test.skip=false' "$T.args"; then
+  ok "T23 mvn 与 mvnd 并存: 门禁走标准 mvn"
+else bad "T23 mvn 与 mvnd 并存: 门禁走标准 mvn (rc=$RC args=$(tr '\n' ' ' <"$T.args" | cut -c1-120))"; fi
+: > "$T.args"
+OUT=$(cd "$T" && env PATH="$T/stubs:$PATH" COV_STUB_ARGS="$T.args" COVERAGE_MVN=mvnd bash "$COV" full 2>&1); RC=$?
+if grep -q 'MVND-CALLED' "$T.args"; then
+  ok "T23b COVERAGE_MVN=mvnd: 显式启用 mvnd"
+else bad "T23b COVERAGE_MVN=mvnd: 显式启用 mvnd (rc=$RC)"; fi
+# light 档同样走 mvn(不跑构建, 只验分派): 无 mvnd 调用即通过
+: > "$T.args"
+OUT=$(cd "$T" && env PATH="$T/stubs:$PATH" COV_STUB_ARGS="$T.args" bash "$COV" light 2>&1); RC=$?
+if ! grep -q 'MVND-CALLED' "$T.args"; then ok "T23c light 档不选 mvnd"
+else bad "T23c light 档不选 mvnd"; fi
 
 echo "PASS=$PASS FAIL=$FAIL"
 exit $FAIL
