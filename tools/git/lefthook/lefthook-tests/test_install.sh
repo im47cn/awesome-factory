@@ -44,10 +44,6 @@ mk_old_yml() { # $1=输出路径 [含gates=1] [含同名旧体tests=1]
     echo '    eslint:'
     echo '      glob: "src/**/*.{js,vue}"'
     echo '      run: npx eslint --fix {staged_files}'
-    if [ "${2:-0}" = "1" ]; then
-      echo '    comment-gate:'
-      echo '      run: python3 .lefthook/comment-gate.py check --repo . {staged_files}'
-    fi
     echo 'pre-push:'
     echo '  piped: true'
     echo '  commands:'
@@ -62,10 +58,6 @@ mk_old_yml() { # $1=输出路径 [含gates=1] [含同名旧体tests=1]
       echo '    mutation-gate:'
       echo '      use_stdin: true'
       echo '      run: bash .lefthook/mutation-gate.sh'
-      echo 'post-merge:'
-      echo '  commands:'
-      echo '    comment-sync:'
-      echo '      run: python3 .lefthook/comment-gate.py sync --repo .'
     fi
   } > "$1"
 }
@@ -107,9 +99,9 @@ run_update "$T4_T"; need "T4 rc=0" $?
 
 T5_T="$S/t5"; mkdir -p "$T5_T"
 mk_old_yml "$T5_T/lefthook.yml" 1 0
-echo "── T5 gates 三件不迁移（留待 §4b 重注入）──"
+echo "── T5 gates 注入件不迁移（留待 §4b 重注入）──"
 run_update "$T5_T"; need "T5 rc=0" $?
-for j in comment-gate mutation-gate comment-sync; do
+for j in mutation-gate; do
   grep -q "$j" "$T5_T/.lefthook/lefthook-local.yml" && fail "T5 $j 误入 local 文件" || pass "T5 $j 未迁移"
 done
 grep -q "留待 install.sh 重注入" "$T5_T/.out" && pass "T5 报告说明 gates 去向" || fail "T5 报告缺去向说明"

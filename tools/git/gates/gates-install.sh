@@ -11,10 +11,6 @@
 #   ② lefthook.yml job 幂等注入（检测/注入均限定对应 hook 的 jobs/commands 段内;
 #      python3 行级手术 + 回读校验, 失败不报成功）:
 #      - pre-push mutation-gate job
-#      - pre-commit comment-gate job——Java 注释棘轮; baseline 缺席=未武装放行
-#      - post-merge comment-sync job——comment-baseline.json 是全树重算单 blob,
-#        git 无法内容合并, merge 后必漂移; 本 job 用 comment-gate.py sync 检漂即
-#        重算落盘（仓未武装 baseline 时 sync 自身 not-armed exit 0, 无害）
 #   ③ .lefthook/gates-lock.json 锚点（上游 HEAD-9 + 落地文件 sha256）
 # 用法: bash gates-install.sh [--repo <path>] [--check]
 #   --repo  目标仓（默认当前目录所属仓）
@@ -203,7 +199,7 @@ while read -r src dst; do
   fi
 done < <(list_face local)
 
-# ── ④ lefthook.yml job 幂等注入（pre-push mutation-gate + pre-commit comment-gate + post-merge comment-sync; 检测/注入均限定对应 hook 段） ──
+# ── ④ lefthook.yml job 幂等注入（pre-push mutation-gate; 检测/注入均限定对应 hook 段） ──
 # run 链语义: awesome-factory 删除防护契约——纯删除推送 exit 0 短路跳过门禁(coderabbit
 # job 同款既定语义), 正常推送/读取异常 exit 1 门禁照跑, 故 || 链在正常推送
 # 必然落 mutation-gate; 不用 {push_files}: 新分支首推无 @{push} 引用时 lefthook 展开
@@ -220,15 +216,6 @@ JOB_BLOCK='    mutation-gate:
       # 删除防护极性契约: guard 0=纯删除推送→短路跳过门禁(awesome-factory 既定语义);
       # guard 1=正常推送/读取异常(fail-open)→|| 落本门禁, 退出码即 job 退出码
       run: bash .lefthook/pre-push-delete-guard.sh || bash .lefthook/mutation-gate.sh'
-
-PM_BLOCK='    comment-sync:
-      run: python3 .lefthook/comment-gate.py sync --repo . --baseline .lefthook/comment-baseline.json'
-
-# 棘轮语义: .lefthook/comment-baseline.json 缺席 = 未武装, gate 放行（防 17 仓装门即拦）;
-# 基线生成/收缩见 awesome-rules skills/delete-comment。基线是仓侧数据, 不进本分发面。
-# {staged_files}: 非本仓改动恒 skip; 本仓未 piped、不收 stdin, 不涉链首 stdin 限制。
-JOB_BLOCK_C='    comment-gate:
-      run: python3 .lefthook/comment-gate.py check --repo . --baseline .lefthook/comment-baseline.json {staged_files}'
 
 # python3 行级手术(不引入 yaml 依赖): 只认对应 hook 的 jobs|commands 段内同名 job——挂在
 # 其他 hook 下的同名 job 不算在位; 注入插到子段末尾并回读校验, 失败不报成功
@@ -337,11 +324,10 @@ PY
 LW="$REPO/lefthook.yml"
 if [ "$MODE" = install ]; then
   if [ ! -f "$LW" ]; then
-    echo "⚠ [gates] 无 lefthook.yml（先经 awesome-factory install.sh 初始化）; 请手动挂 pre-push mutation-gate 与 post-merge comment-sync job"
+    echo "⚠ [gates] 无 lefthook.yml（先经 awesome-factory install.sh 初始化）; 请手动挂 pre-push mutation-gate job"
   else
     guard_dest "$LW"
     lw_job "$LW" inject pre-push mutation-gate "  jobs:" "$JOB_BLOCK" || { echo "✗ [gates] lefthook.yml pre-push job 注入失败"; fail=1; }
-    lw_job "$LW" inject post-merge comment-sync "  commands:" "$PM_BLOCK" || { echo "✗ [gates] lefthook.yml post-merge job 注入失败"; fail=1; }
   fi
   # yml 就绪 ≠ shim 激活: lefthook 只在被 install 生成的 .git/hooks shim 里被调用, 仅改
   # yml 不会重建 shim(post-merge 这类后加 hook 尤其如此); hooksPath 外包或 binary 缺席时不代跑
@@ -360,7 +346,7 @@ if [ "$MODE" = install ]; then
   fi
 else
   if [ ! -f "$LW" ]; then
-    echo "✗ [gates] lefthook.yml 缺席: pre-push mutation-gate / post-merge comment-sync job 无处挂载（--check 失败; 先经 awesome-factory install.sh 初始化）"
+    echo "✗ [gates] lefthook.yml 缺席: pre-push mutation-gate job 无处挂载（--check 失败; 先经 awesome-factory install.sh 初始化）"
     fail=1
   else
     if lw_job "$LW" check pre-push mutation-gate "  jobs:" "$JOB_BLOCK" >/dev/null 2>&1; then
@@ -369,42 +355,6 @@ else
       echo "✗ [gates] lefthook.yml pre-push jobs 缺 mutation-gate job（--check 失败; 重跑 install 幂等注入）"
       fail=1
     fi
-    if lw_job "$LW" check post-merge comment-sync "  commands:" "$PM_BLOCK" >/dev/null 2>&1; then
-      echo "✔ [gates] lefthook.yml post-merge comment-sync job 在位"
-    else
-      echo "✗ [gates] lefthook.yml post-merge commands 缺 comment-sync job（--check 失败; 重跑 install 幂等注入）"
-      fail=1
-    fi
-    # shim 一致性: pre-push shim 在位(lefthook 管理)而 post-merge shim 缺 → yml 就绪但未激活,
-    # 改 yml 不会自动重建 shim。整体未激活或两者齐备均视为可接受（binary 缺席时不误报）
-    hooks_dir=$(git -C "$REPO" rev-parse --git-path hooks)
-    case "$hooks_dir" in /*) ;; *) hooks_dir="$REPO/$hooks_dir" ;; esac
-    if [ -f "$hooks_dir/pre-push" ] && grep -q lefthook "$hooks_dir/pre-push" && [ ! -f "$hooks_dir/post-merge" ]; then
-      echo "✗ [gates] pre-push shim 在位而 post-merge shim 缺失: 手动跑 lefthook install（--check 失败）"
-      fail=1
-    else
-      echo "✔ [gates] hook shim 状态可接受（pre-push 激活或整体未激活）"
-    fi
-  fi
-fi
-
-# ── ④c lefthook.yml pre-commit comment-gate job 注入（幂等; Java 注释棘轮） ──
-if [ "$MODE" = install ]; then
-  if [ ! -f "$LW" ]; then
-    echo "⚠ [gates] 无 lefthook.yml; 请手动挂 pre-commit comment-gate job"
-  else
-    guard_dest "$LW"
-    lw_job "$LW" inject pre-commit comment-gate "  jobs:" "$JOB_BLOCK_C" || { echo "✗ [gates] lefthook.yml comment-gate job 注入失败"; fail=1; }
-  fi
-else
-  if [ ! -f "$LW" ]; then
-    echo "✗ [gates] lefthook.yml 缺席: pre-commit comment-gate job 无处挂载（--check 失败）"
-    fail=1
-  elif lw_job "$LW" check pre-commit comment-gate "  jobs:" "$JOB_BLOCK_C" >/dev/null 2>&1; then
-    echo "✔ [gates] lefthook.yml pre-commit comment-gate job 在位"
-  else
-    echo "✗ [gates] lefthook.yml pre-commit jobs 缺 comment-gate job（--check 失败; 重跑 install 幂等注入）"
-    fail=1
   fi
 fi
 
