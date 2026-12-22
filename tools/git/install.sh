@@ -111,10 +111,10 @@ echo "✔ node $(node -v)"
 
 # update 会用上游模板覆盖 lefthook.yml（copy_one 无条件 cp）：仓自有 jobs 由 migrate_lefthook_local.py
 # 在覆盖前迁入 .lefthook/lefthook-local.yml（模板 extends 该文件，迁移件继续生效）；
-# gates-install 注入的 mutation-gate/comment-gate/comment-sync 不迁移，先记曾装状态，§4 后重跑 gates-install 恢复
+# gates-install 注入的 mutation-gate 不迁移，先记曾装状态，§4 后重跑 gates-install 恢复
 GATES_WAS_INSTALLED=0
 if [ "$MODE" = "update" ] && [ -f "$TARGET/lefthook.yml" ] \
-   && grep -Eq '^[[:space:]]+(mutation-gate|comment-gate|comment-sync):' "$TARGET/lefthook.yml"; then
+   && grep -Eq '^[[:space:]]+mutation-gate:' "$TARGET/lefthook.yml"; then
   GATES_WAS_INSTALLED=1
 fi
 

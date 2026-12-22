@@ -10,8 +10,8 @@
   （迁了会永久遮蔽上游对该 job 的更新）
 - hook 级标量冲突 → 主文件胜 → 仅迁移模板缺失的键（如 parallel: true），
   同名键不迁移（迁了也是死键）
-- gates-install 注入的 mutation-gate / comment-gate / comment-sync 不迁移
-  （它们由 install.sh §4b 重注入，保持与 GATES_WAS_INSTALLED 探测同一三件套）
+- gates-install 注入的 mutation-gate 不迁移
+  （由 install.sh §4b 重注入，与 GATES_WAS_INSTALLED 探测同一口径）
 - 已下线的上游模板 job（RETIRED_JOBS，按 hook + job 名）不迁移：旧 lefthook.yml 里是上游
   模板旧版分发的副本，不是仓自有命令——迁入 local 会让已下线门禁经深合并继续生效；
   其他 hook 下的同名 job 是仓自有命令，照常迁移
@@ -29,7 +29,7 @@ import os
 import re
 import sys
 
-GATES_JOBS = ("mutation-gate", "comment-gate", "comment-sync")
+GATES_JOBS = ("mutation-gate",)
 RETIRED_JOBS = (("pre-push", "sourcery-gate"),)
 HOOK_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):\s*$")
 SCALAR_RE = re.compile(r"^  ([A-Za-z][A-Za-z0-9_-]*):")

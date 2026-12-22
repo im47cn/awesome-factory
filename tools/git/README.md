@@ -45,7 +45,7 @@ bash /path/to/awesome-factory/tools/git/install.sh --update /path/to/业务项�
 `--update` 与首次安装的区别：
 
 - 配置文件（`commitlint.config.cjs` / `.versionrc.cjs` / `lefthook.yml` / `.lefthook/*.sh` + `.lefthook/spec_check.py`）与 commit 模板：**无条件覆盖**（首次安装遇已存在会询问）；旧版 `.js` 分发名与上游 `.cjs` 字节一致时自动删除迁移，被业务改写则保留点名（issue #131）；已下线分发件（`install.sh` 的 `RETIRED` 清单）清理旧装残留——目标 `lefthook.yml` / `lefthook-local.yml` 不再引用才删，仍引用或无法读取则保留点名（删了 pre-push 即断），路径含符号链接拒绝沿链删除，`--check` 检出即报「遗留」
-- **仓自有命令再注入**（2026-12-06 起）：覆盖 `lefthook.yml` 前，模板外仓自有 job（如 eslint / stylelint / typecheck / sca-gate 等）自动迁入 `.lefthook/lefthook-local.yml`（逐条点名，文件入库共享给全团队）；与上游模板同名但内容不同的 job **不迁移**（`extends` 同名合并以 local 文件胜出，迁入会永久遮蔽上游演进），只大声告警。mutation-gate / comment-gate / comment-sync 三件由 gates 注入面维护，不参与迁移（覆盖后自动重注入）；已下线的上游模板 job（`migrate_lefthook_local.py` 的 `RETIRED_JOBS`，按 hook + job 名，如 `pre-push.sourcery-gate`）不迁移——它是旧模板分发的副本而非仓自有命令，迁入 local 会让已下线门禁继续生效；其他 hook 下的同名 job 是仓自有命令，照迁
+- **仓自有命令再注入**（2026-12-06 起）：覆盖 `lefthook.yml` 前，模板外仓自有 job（如 eslint / stylelint / typecheck / sca-gate 等）自动迁入 `.lefthook/lefthook-local.yml`（逐条点名，文件入库共享给全团队）；与上游模板同名但内容不同的 job **不迁移**（`extends` 同名合并以 local 文件胜出，迁入会永久遮蔽上游演进），只大声告警。mutation-gate 由 gates 注入面维护，不参与迁移（覆盖后自动重注入）；已下线的上游模板 job（`migrate_lefthook_local.py` 的 `RETIRED_JOBS`，按 hook + job 名，如 `pre-push.sourcery-gate`）不迁移——它是旧模板分发的副本而非仓自有命令，迁入 local 会让已下线门禁继续生效；其他 hook 下的同名 job 是仓自有命令，照迁
 - hook：自动清理本工具旧版直写的 `commit-msg` 后重跑 `lefthook install`；非本工具、非 lefthook 生成的 hook **一律跳过**，`core.hooksPath` 被 husky 等接管时同样跳过，避免破坏既有方案
 - 全局工具、`package.json` scripts：与首次相同（检测补装 / 幂等注入）
 
