@@ -19,6 +19,14 @@ FACTORY="$REPO/.factory"
 HOST="python3 ${FACTORY}/hosting.py"
 MAX_TRIAGE="${MAX_TRIAGE:-5}"
 ${HOST} auth ok >/dev/null 2>&1 || { echo "Hosting platform unavailable (hosting auth)" >&2; exit 2; }
+# 工作项 triage 停用（事项117 拍板「只接 MR 面」）：Codeup 工作项与仓库
+# 无 API 关联，workitems:search 无仓库维度过滤，逐条裁决会越界整个 Projex
+# 项目写 factory:* 标签 → 本批次跳过。daily-regression 开单不受影响
+# （其去重查询走 issue list，见 daily-regression.sh）。
+if [ "$(${HOST} platform)" = "codeup" ]; then
+  echo "工作项 triage 停用（只接 MR 面）：本仓为 Codeup，跳过 triage 批次" >&2
+  exit 0
+fi
 # 链副作用共享库（契约：REPO/ISSUE 已定义；ADR-008 起 REPO_SLUG 不再需要）
 source "${FACTORY}/factory-lib.sh"
 # --- R4 成本熔断：批次是 LLM 成本入口之一（手动直跑路径此前无门，

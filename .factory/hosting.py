@@ -744,7 +744,9 @@ class CodeupAdapter:
         # 【live】workitems:search：category 必填（workitemTypeId 过滤被拒
         # "工作项类型不能为空"）;分页 perPage/page;摘要有 description——
         # description 载体标签零 N+1。state 过滤客户端做（search 无
-        # logicalStatus 参数）;label 过滤"含有"语义对齐 GitHub
+        # logicalStatus 参数）;label 过滤"含有"语义对齐 GitHub。
+        # 工作项 triage 的停用（事项117「只接 MR 面」）在 triage-batch.sh
+        # 入口按 platform 分流，本 primitive 保留供 daily-regression 去重查询。
         space = self._space_id("issue list")
         category = os.environ.get("CODEUP_WORKITEM_CATEGORY", "Task")
         _, org = self._cfg()
@@ -1310,6 +1312,9 @@ def _build_parser():
     ap = sub.add_parser("auth")
     ap.add_argument("ok", nargs="?", default="ok")  # `auth ok` 探测惯用形
 
+    # 平台检测（bash 侧按入口分流用）：输出 codeup|github，无需凭据
+    sub.add_parser("platform")
+
     sp = sub.add_parser("label")
     lsp = sp.add_subparsers(dest="label_cmd", required=True)
     en = lsp.add_parser("ensure")
@@ -1541,6 +1546,10 @@ def main(argv):
 
         if args.cmd == "auth":
             sys.exit(0 if ad.auth_ok() else 1)
+
+        if args.cmd == "platform":
+            print(ad.name)
+            sys.exit(0)
 
         if args.cmd == "label":
             _cmd_label(ad, args)
