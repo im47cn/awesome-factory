@@ -858,6 +858,14 @@ class TestCli:
             capture_output=True, text=True, timeout=15)
         assert r.returncode == 2, (r.returncode, r.stderr[-200:])
 
+    def test_platform_cmd_prints_adapter_name(self, monkeypatch, capsys):
+        """CLI `platform` 输出当前适配器名（triage-batch.sh 按此入口分流）。"""
+        monkeypatch.setattr(hosting, "FACTORY_HOSTING", "codeup")
+        with pytest.raises(SystemExit) as e:
+            hosting.main(["platform"])
+        assert e.value.code == 0
+        assert capsys.readouterr().out.strip() == "codeup"
+
     def test_req_malformed_json_fail_closed(self, monkeypatch):
         """PR #64 Sourcery：200 + 畸形体必须转 HostingError（exit 2 域），
         裸 JSONDecodeError 不逃出适配器边界。"""
