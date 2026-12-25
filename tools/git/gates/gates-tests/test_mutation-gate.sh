@@ -130,6 +130,7 @@ out=$(cd "$T" && PATH="$NPX:$PATH" bash "$GATES/mutation-gate.sh" 2>&1); rc=$?
 if [ "$rc" -eq 0 ] && grep -Fxq 'src/my dir/a b.ts' "$ARGLOG" && ! grep -Fxq 'src/my' "$ARGLOG"; then
   ok "T5f 空白路径 → 单实参完整传递"
 else bad "T5f (rc=$rc) $(cat "$ARGLOG" 2>/dev/null | tr '\n' ' ')"; fi
+if printf '%s' "$out" | grep -q '预算 1800s'; then ok "T5f 未设 MUTATION_GATE_BUDGET → 默认 1800s"; else bad "T5f 默认预算 (out=$out)"; fi
 
 # T6: --ci 全量档 → 遍历 pitest 模块且不传 -DtargetClasses（本地档才收窄）
 STUB=$(mktemp -d "${TMPDIR:-/tmp}/gates-mvnlog.XXXXXX"); DIRS+=("$STUB")
