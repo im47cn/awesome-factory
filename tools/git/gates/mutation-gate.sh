@@ -12,7 +12,7 @@
 #   java → PIT 红线（awesome-factory 迁入; 模块判定按变更文件全路径向上最近 pom.xml——
 #          修复嵌套 Maven 模块漏检。质量档位见上方两档说明）
 #   ts   → StrykerJS 快速档: diff 驱动只变异本次变更文件、--incremental 增量、
-#          预算封顶（默认 180s，MUTATION_GATE_BUDGET 可调, 须正整数秒）；
+#          预算封顶（默认 1800s，MUTATION_GATE_BUDGET 可调, 须正整数秒）；
 #          仅"看门狗确证"的超时放行转提示（不绑架 push），外部终止/OOM 同状态码不放行
 # 红线: java PIT 变异分 ≥ pom <mutationThreshold>; ts 变异分 ≥ stryker.config.json
 #       thresholds.break（模板默认 50，仓可调）
@@ -264,12 +264,12 @@ if [ "$want_ts" = 1 ]; then
       done <<<"$prod_ts"
       if [ ${#MUT[@]} -eq 0 ]; then
         echo "○ [mutation] ts: 生产 TS 变更仅含已删除文件(无可变异目标), 跳过"
-      elif ! printf '%s' "${MUTATION_GATE_BUDGET:-180}" | grep -qE '^[1-9][0-9]*$'; then
+      elif ! printf '%s' "${MUTATION_GATE_BUDGET:-1800}" | grep -qE '^[1-9][0-9]*$'; then
         # 预算先验: 非法值会被 sleep 拒收, 看门狗行为不可预期(早杀或永不杀)——不进该路径
-        echo "✗ [mutation] ts: MUTATION_GATE_BUDGET 非法(须为正整数秒): '${MUTATION_GATE_BUDGET:-180}'"
+        echo "✗ [mutation] ts: MUTATION_GATE_BUDGET 非法(须为正整数秒): '${MUTATION_GATE_BUDGET:-1800}'"
         fail=1
       else
-        budget="${MUTATION_GATE_BUDGET:-180}"
+        budget="${MUTATION_GATE_BUDGET:-1800}"
         n=$(( ${#MUT[@]} / 2 ))
         echo "▶ [mutation] ts: StrykerJS 快速档 ($n 个变更文件, 预算 ${budget}s, 阈值见 stryker.config.json thresholds.break)"
         # --no-install: 本地未装 stryker 即失败（fail-closed 接入不完整），不静默联网装
