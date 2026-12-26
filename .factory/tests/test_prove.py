@@ -32,7 +32,9 @@ for path in glob.glob("test_*.py"):
                 failed += 1
 os.makedirs("target/surefire-reports", exist_ok=True)
 with open("target/surefire-reports/TEST-calc.xml", "w") as fh:
-    fh.write(f'<testsuites tests="{ran}"><testsuite name="calc" tests="{ran}" failures="{failed}" errors="0"/></testsuites>')
+    # 头计数写死 0：复刻 surefire 对 JUnit5 @Nested 类的 XML（用例只在 <testcase> 里）。
+    fh.write('<testsuite tests="0" failures="0" errors="0">' + '<testcase><failure/></testcase>' * failed
+             + '<testcase/>' * (ran - failed) + '</testsuite>')
 sys.exit(1 if failed else 0)
 """
 NO_TESTS = ["NO-RED base {a} test_calc: no tests ran (tests=0)",
@@ -105,7 +107,7 @@ def _prove(tmp_path, cwd, *argv):
     (["--test-cmd", "python3 {runner} NoSuch"], NO_TESTS, 1,  # exit 0 但 tests=0
      "# head: code=0 xml=1 tests=0 failures=0 errors=0"),
     (["--test-cmd", "true"], NO_TESTS, 1, "# base: code=0 xml=0 tests=0 failures=0 errors=0"),  # 不产 XML
-    (["--test-cmd", "printf '%s' '<testsuite tests=\"2\" failures=\"1\"/>' > junit.xml"],  # exit 0 但 XML 有失败：仅告警
+    (["--test-cmd", "printf '%s' '<testsuites tests=\"2\"><testsuite tests=\"2\" failures=\"1\"/></testsuites>' > junit.xml"],  # 无 <testcase>：属性兜底、根不重复计；exit 0 但 XML 有失败仅告警
      ["NO-RED base {a} test_calc: passed (tests=2)", "GREEN head {b} test_calc: passed (tests=2)"], 1,
      "# base: code=0 xml=1 tests=2 failures=1 errors=0  [warn: exit code disagrees with xml failures/errors]"),
     (["--base-branch", "no-such-ref"], [], 2),

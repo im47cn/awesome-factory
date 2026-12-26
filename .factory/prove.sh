@@ -54,9 +54,12 @@ def reports(root):
 
 
 def tally(path):
-    """按所有 <testsuite> 求和；根为 <testsuites> 时不重复计父节点。"""
+    """按 <testcase> 求和（surefire 给 JUnit5 @Nested 类写的 tests 属性可为 0）；没有 <testcase> 才退回 <testsuite> 属性。"""
     try:
         root = ET.parse(path).getroot()
+        cases = [[c.tag.rsplit("}", 1)[-1] for c in e] for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "testcase"]
+        if cases:
+            return {"tests": len(cases), **{k + "s": sum(k in c for c in cases) for k in ("failure", "error")}}
         suites = [e for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "testsuite"] or [root]
         return {k: sum(int(e.get(k) or 0) for e in suites) for k in ("tests", "failures", "errors")}
     except (OSError, ValueError, ET.ParseError):
