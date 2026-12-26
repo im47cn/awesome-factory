@@ -1,0 +1,137 @@
+"""prove.sh 契约：修前红 / 修后绿判定的正反路径、临时 worktree 清理、单文件取出执行。
+
+夹具仓用假 runner 真跑 test_*.py 并写 surefire XML（秒级，不依赖真 Maven）：A（calc 有 bug）
+→ B（修复 + test_calc.py）；broken = B + 恒失败断言；more = B + 新增通过断言。
+A 自带两份旧 XML（一份被 runner 原地覆盖、一份不动）钉住「只统计本次运行新增/更新的报告」。
+"""
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from gitenv import git_env
+
+PROVE = Path(__file__).resolve().parents[1] / "prove.sh"
+BUG, FIX = "def add(a, b):\n    return a - b\n", "def add(a, b):\n    return a + b\n"
+TESTS = ("import calc\n\n\ndef test_add_ints():\n    assert calc.add(5, 3) == 8\n\n\n"
+         "def test_add_neg():\n    assert calc.add(-1, 1) == 0\n")
+REPORTS = "target/surefire-reports/"
+# argv[1] 是 test 名子串过滤：传不存在的名字 = 拷了测试文件但一条没执行。
+RUNNER = """import glob, importlib, os, sys
+sys.path[:0] = [os.getcwd()]
+ran = failed = 0
+for path in glob.glob("test_*.py"):
+    mod = importlib.import_module(path[:-3])
+    for name in dir(mod):
+        if name.startswith("test_") and (len(sys.argv) < 2 or sys.argv[1] in name):
+            ran += 1
+            try:
+                getattr(mod, name)()
+            except AssertionError:
+                failed += 1
+os.makedirs("target/surefire-reports", exist_ok=True)
+with open("target/surefire-reports/TEST-calc.xml", "w") as fh:
+    fh.write(f'<testsuites tests="{ran}"><testsuite name="calc" tests="{ran}" failures="{failed}" errors="0"/></testsuites>')
+sys.exit(1 if failed else 0)
+"""
+NO_TESTS = ["NO-RED base {a} test_calc: no tests ran (tests=0)",
+            "NOT-GREEN head {b} test_calc: no tests ran (tests=0)"]
+
+
+def _git(repo, *args):
+    r = subprocess.run(["git", "-C", str(repo), "-c", "user.email=test@example.com", "-c", "user.name=test",
+                        "-c", "commit.gpgsign=false", *args], env=git_env(), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def _commit(repo, files):
+    for rel, text in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "fixture")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture()
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    shas = {}
+    shas["a"] = _commit(r, {"calc.py": BUG, REPORTS + "TEST-calc.xml": '<testsuite tests="99"/>',
+                            REPORTS + "TEST-stale.xml": '<testsuite tests="50"/>'})
+    shas["b"] = _commit(r, {"calc.py": FIX, "test_calc.py": TESTS})
+    _git(r, "update-ref", "refs/remotes/origin/develop", shas["a"])
+    for branch, key, extra in (("broken", "c", "\n\ndef test_bogus():\n    assert calc.add(1, 1) == 3\n"),
+                               ("more", "d", "\n\ndef test_add_zero():\n    assert calc.add(0, 0) == 0\n")):
+        shas[key] = _commit(r, {"test_calc.py": TESTS + extra})
+        _git(r, "branch", branch)
+        _git(r, "reset", "-q", "--hard", shas["b"])
+    return r, shas
+
+
+@pytest.fixture()
+def runner(tmp_path):
+    p = tmp_path / "runner.py"
+    p.write_text(RUNNER)
+    return str(p)
+
+
+def _prove(tmp_path, cwd, *argv):
+    env = git_env()
+    env["TMPDIR"] = str(tmp_path / "tmp")  # mktemp 落私有目录：清空断言不受套件外进程干扰
+    (tmp_path / "tmp").mkdir(exist_ok=True)
+    p = subprocess.run(["bash", *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=180)
+    assert not list((tmp_path / "tmp").iterdir()), p.stderr  # 临时目录（含两个 worktree）已清
+    return p
+
+
+@pytest.mark.parametrize("case", [
+    ([], ["RED base {a} test_calc: failed (tests=2)", "GREEN head {b} test_calc: passed (tests=2)"], 0,
+     "# base: code=1 xml=1 tests=2 failures=2 errors=0"),
+    (["--test-cmd", "python3 {runner} add -Dtest=calc"],
+     ["RED base {a} calc: failed (tests=2)", "GREEN head {b} calc: passed (tests=2)"], 0, "# PROVED"),
+    (["--label", "add v2"], ["RED base {a} add-v2: failed (tests=2)", "GREEN head {b} add-v2: passed (tests=2)"], 0),
+    (["--base-branch", "{b}", "--head-ref", "more"],  # sha 当基线：基线已修复 → 不红
+     ["NO-RED base {b} test_calc: passed (tests=3)", "GREEN head {d} test_calc: passed (tests=3)"], 1,
+     "# NOT PROVED: base: expected failure, got passed"),
+    (["--head-ref", "broken"],  # HEAD 带恒失败断言 → 不绿
+     ["RED base {a} test_calc: failed (tests=3)", "NOT-GREEN head {c} test_calc: failed (tests=3)"], 1,
+     "head: expected success, got failed"),
+    (["--test-cmd", "python3 {runner} NoSuch"], NO_TESTS, 1,  # exit 0 但 tests=0
+     "# head: code=0 xml=1 tests=0 failures=0 errors=0"),
+    (["--test-cmd", "true"], NO_TESTS, 1, "# base: code=0 xml=0 tests=0 failures=0 errors=0"),  # 不产 XML
+    (["--test-cmd", "printf '%s' '<testsuite tests=\"2\" failures=\"1\"/>' > junit.xml"],  # exit 0 但 XML 有失败：仅告警
+     ["NO-RED base {a} test_calc: passed (tests=2)", "GREEN head {b} test_calc: passed (tests=2)"], 1,
+     "# base: code=0 xml=1 tests=2 failures=1 errors=0  [warn: exit code disagrees with xml failures/errors]"),
+    (["--base-branch", "no-such-ref"], [], 2),
+    (["--base-branch", "{b}"], [], 2),  # diff 无测试文件
+], ids=["red-green", "label-from-Dtest", "label-flag", "base-not-red", "head-not-green", "zero-tests-xml",
+        "zero-tests-no-xml", "exit-xml-mismatch", "bad-ref", "no-test-files"])
+def test_verdicts(repo, runner, tmp_path, case):
+    r, shas = repo
+    extra, lines, code, *summary = case
+    p = _prove(tmp_path, r, str(PROVE), "--base-branch", "develop", "--test-cmd", f"python3 {runner}",
+               *[a.format(runner=runner, **shas) for a in extra])
+    assert p.stdout.splitlines()[:2] == [line.format(**shas) for line in lines]
+    assert p.returncode == code
+    assert all(s in p.stdout for s in summary)
+    assert _git(r, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert _git(r, "rev-parse", "HEAD") == shas["b"] and not _git(r, "status", "--porcelain")
+
+
+def test_single_file_copy_from_other_cwd(repo, runner, tmp_path):
+    r, shas = repo
+    solo = tmp_path / "solo"  # 只放拷走的单文件：同目录没有任何可依赖的东西
+    solo.mkdir()
+    shutil.copy2(PROVE, solo / "copied-prove.sh")
+    p = _prove(tmp_path, tmp_path, str(solo / "copied-prove.sh"), "--repo", str(r), "--base-branch", "origin/develop",
+               "--test-cmd", f"python3 {runner}")
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines()[:2] == [
+        f"RED base {shas['a']} test_calc: failed (tests=2)", f"GREEN head {shas['b']} test_calc: passed (tests=2)"]
+    assert "# test files copied into base (1): test_calc.py" in p.stdout
