@@ -6,6 +6,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,8 +17,8 @@ from pathlib import Path
 STALE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
          "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE")
 ENV = {k: v for k, v in os.environ.items() if k not in STALE}
-TEST_FILE = re.compile(r"src/test/|(^|/)tests?/|Test\w*\.java$|Test\.kt$|(^|/)test_\w+\.py$"
-                      r"|\w+_test\.\w+$|\w+\.(test|spec)\.[cm]?[jt]sx?$")
+TEST_FILE = re.compile(r"src/test/|(^|/)tests?/|(^|/)__tests__/|Test\w*\.(java|kt)$|\w+Tests?\.(java|kt)$"
+                      r"|(^|/)test_\w+\.py$|\w+_test\.\w+$|\w+\.(test|spec)\.[cm]?[jt]sx?$")
 SIDES = ("base", "head")
 
 
@@ -54,35 +55,65 @@ def reports(root):
 
 
 def tally(path):
-    """按 <testcase> 求和（surefire 给 JUnit5 @Nested 类写的 tests 属性可为 0）；没有 <testcase> 才退回 <testsuite> 属性。"""
+    """按 <testcase> 求和（surefire 给 JUnit5 @Nested 类写的 tests 属性可为 0）；没有 <testcase> 才退回 <testsuite> 属性。<skipped> 不算已执行。"""
     try:
         root = ET.parse(path).getroot()
         cases = [[c.tag.rsplit("}", 1)[-1] for c in e] for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "testcase"]
         if cases:
-            return {"tests": len(cases), **{k + "s": sum(k in c for c in cases) for k in ("failure", "error")}}
+            ran = [c for c in cases if "skipped" not in c]
+            return {"tests": len(ran), **{k + "s": sum(k in c for c in ran) for k in ("failure", "error")}}
         suites = [e for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "testsuite"] or [root]
-        return {k: sum(int(e.get(k) or 0) for e in suites) for k in ("tests", "failures", "errors")}
+        tot = {k: sum(int(e.get(k) or 0) for e in suites) for k in ("tests", "failures", "errors", "skipped")}
+        tot["tests"] -= tot.pop("skipped")
+        return tot
     except (OSError, ValueError, ET.ParseError):
         return None
 
 
-def run_side(wt, cmd):
+def _kill(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def run_side(wt, cmd, timeout):
     before = reports(wt)
-    code = subprocess.run(["bash", "-c", cmd], cwd=wt, env=ENV, stdin=subprocess.DEVNULL,
-                          stdout=sys.stderr).returncode
+    proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], cwd=wt, env=ENV, stdin=subprocess.DEVNULL,
+                            stdout=sys.stderr, start_new_session=True)
+    timed_out = False
+    try:
+        code = proc.wait(timeout=timeout or None)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill(proc)
+        code = proc.returncode
+    except BaseException:
+        _kill(proc)
+        raise
     fresh = {p: m for p, m in reports(wt).items() if before.get(p) != m}
     tot = dict.fromkeys(("tests", "failures", "errors"), 0)
     for p in fresh:
         for k, v in (tally(p) or {}).items():
             tot[k] += v
-    return {"code": code, "xml": len(fresh), **tot}
+    r = {"code": code, "xml": len(fresh), **tot}
+    if timed_out:
+        r["timeout"] = True
+    return r
 
 
 def judge(side, sha, label, r):
-    ok = r["tests"] > 0 and (r["code"] != 0 if side == "base" else r["code"] == 0)
-    state = "no tests ran" if not r["tests"] else "passed" if r["code"] == 0 else "failed"
+    ok = not r.get("timeout") and r["tests"] > 0 and (r["code"] != 0 if side == "base" else r["code"] == 0)
+    state = ("timed out" if r.get("timeout") else "no tests ran" if not r["tests"]
+             else "passed" if r["code"] == 0 else "failed")
     good, bad = {"base": ("RED", "NO-RED"), "head": ("GREEN", "NOT-GREEN")}[side]
     return ok, f"{good if ok else bad} {side} {sha} {label}: {state} (tests={r['tests']})", state
+
+
+def _on_term(signum, frame):
+    signal.signal(signum, signal.SIG_DFL)
+    raise SystemExit(128 + signum)
 
 
 def main():
@@ -92,7 +123,9 @@ def main():
     ap.add_argument("--repo", default=".", help="repository path (default: cwd)")
     ap.add_argument("--label", help="test label in verdict lines (default: -Dtest= value or changed test file stems)")
     ap.add_argument("--head-ref", default="HEAD", help="commit under test, for replaying other branches")
+    ap.add_argument("--timeout", type=int, default=1800, help="per-side timeout in seconds (0 = no limit; default: 1800)")
     a = ap.parse_args()
+    signal.signal(signal.SIGTERM, _on_term)
     repo = Path(a.repo)
     head = resolve(repo, a.head_ref)
     base = git(repo, "merge-base", resolve(repo, a.base_branch), head)
@@ -116,7 +149,7 @@ def main():
             shutil.copy2(tmp / "head" / f, tmp / "base" / f)
         runs, oks = {}, {}
         for side, sha in zip(SIDES, (base, head)):
-            runs[side] = run_side(tmp / side, a.test_cmd)
+            runs[side] = run_side(tmp / side, a.test_cmd, a.timeout)
             oks[side] = judge(side, sha, label, runs[side])
             print(oks[side][1], flush=True)
     finally:
@@ -125,7 +158,7 @@ def main():
         git(repo, "worktree", "prune", check=False)
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print(f"# test files copied into base ({len(files)}): {', '.join(files)}")
+    print(f"# test files copied into base ({len(files)}): {', '.join(files)}  [path/name heuristic]")
     for side in SIDES:
         r = runs[side]
         flag = r["tests"] and (r["code"] == 0) != (r["failures"] + r["errors"] == 0)

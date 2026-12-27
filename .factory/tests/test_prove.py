@@ -4,8 +4,11 @@
 → B（修复 + test_calc.py）；broken = B + 恒失败断言；more = B + 新增通过断言。
 A 自带两份旧 XML（一份被 runner 原地覆盖、一份不动）钉住「只统计本次运行新增/更新的报告」。
 """
+import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -137,3 +140,117 @@ def test_single_file_copy_from_other_cwd(repo, runner, tmp_path):
     assert p.stdout.splitlines()[:2] == [
         f"RED base {shas['a']} test_calc: failed (tests=2)", f"GREEN head {shas['b']} test_calc: passed (tests=2)"]
     assert "# test files copied into base (1): test_calc.py" in p.stdout
+
+
+RUNNER_SKIP = RUNNER.replace("'<testcase/>' * (ran - failed)",
+                             "'<testcase/>' * (ran - failed) + '<testcase><skipped/></testcase>'")
+SKIP_ONLY = """import os, sys
+sys.path.insert(0, os.getcwd())
+import calc
+open("TEST-skip.xml", "w").write('<testsuite><testcase><skipped/></testcase></testsuite>')
+sys.exit(0 if calc.add(1, 1) == 2 else 1)
+"""
+
+
+def test_test_file_heuristic_java_and_dunder_tests(repo, tmp_path):
+    r, shas = repo
+    _git(r, "checkout", "-q", "-b", "nested", shas["a"])
+    _commit(r, {"src/main/java/FooTest.java": "class FooTest {}\n",
+                "web/__tests__/bar.js": "test('x', () => {});\n"})
+    p = _prove(tmp_path, r, str(PROVE), "--base-branch", "develop", "--test-cmd", "true")
+    assert p.returncode == 1, p.stderr  # 认出测试文件（非 exit 2），只是无报告
+    assert "FooTest.java" in p.stdout and "__tests__/bar.js" in p.stdout
+
+
+def test_skipped_testcases_not_counted(repo, tmp_path):
+    r, shas = repo
+    skip_runner = tmp_path / "runner_skip.py"
+    skip_runner.write_text(RUNNER_SKIP)
+    p = _prove(tmp_path, r, str(PROVE), "--base-branch", "develop", "--test-cmd", f"python3 {skip_runner} add")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.splitlines()[:2] == [
+        f"RED base {shas['a']} test_calc: failed (tests=2)", f"GREEN head {shas['b']} test_calc: passed (tests=2)"]
+
+
+def test_skipped_testsuite_attr_fallback(repo, tmp_path):
+    r, shas = repo
+    cmd = "printf '%s' '<testsuite tests=\"3\" skipped=\"1\" failures=\"1\"/>' > junit.xml"
+    p = _prove(tmp_path, r, str(PROVE), "--base-branch", "develop", "--test-cmd", cmd)
+    assert "# head: code=0 xml=1 tests=2 failures=1 errors=0" in p.stdout
+
+
+def test_only_skipped_is_no_tests_ran(repo, tmp_path):
+    r, shas = repo
+    script = tmp_path / "skip_only.py"
+    script.write_text(SKIP_ONLY)
+    p = _prove(tmp_path, r, str(PROVE), "--base-branch", "develop", "--test-cmd", f"python3 {script}")
+    assert p.returncode == 1
+    assert p.stdout.splitlines()[1] == f"NOT-GREEN head {shas['b']} test_calc: no tests ran (tests=0)"
+
+
+def test_pipefail_propagates_pipeline_failure(repo, runner, tmp_path):
+    r, shas = repo
+    p = _prove(tmp_path, r, str(PROVE), "--base-branch", "develop", "--test-cmd", f"python3 {runner} add | tee /dev/null")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.splitlines()[:2] == [
+        f"RED base {shas['a']} test_calc: failed (tests=2)", f"GREEN head {shas['b']} test_calc: passed (tests=2)"]
+
+
+HANG = """import os, subprocess, sys, time
+sys.path.insert(0, os.getcwd())
+import calc
+if calc.add(1, 1) != 0:  # 仅基线（bug 版 calc）挂起；head 正常跑 runner
+    sys.exit(0)
+open(sys.argv[1], "w").write(str(os.getpid()))
+child = subprocess.Popen(["sleep", "60"])
+open(sys.argv[1] + ".child", "w").write(str(child.pid))
+time.sleep(60)
+"""
+
+
+def _dead(pid):
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_side_timeout_kills_children_and_continues(repo, runner, tmp_path):
+    r, shas = repo
+    hang_py = tmp_path / "hang.py"
+    hang_py.write_text(HANG)
+    pidfile = tmp_path / "hang.pid"
+    hang = f"python3 {hang_py} {pidfile} && python3 {runner} add"
+    p = _prove(tmp_path, r, str(PROVE), "--base-branch", "develop", "--timeout", "1", "--test-cmd", hang)
+    assert p.returncode == 1
+    assert p.stdout.splitlines()[:2] == [
+        f"NO-RED base {shas['a']} test_calc: timed out (tests=0)", f"GREEN head {shas['b']} test_calc: passed (tests=2)"]
+    assert "# base: code=-9 xml=0 tests=0 failures=0 errors=0 timeout=True" in p.stdout
+    assert _dead(int(pidfile.read_text())) and _dead(int(Path(str(pidfile) + ".child").read_text()))
+
+
+def test_sigterm_cleans_worktrees_and_children(repo, tmp_path):
+    r, shas = repo
+    hang_py = tmp_path / "hang.py"
+    hang_py.write_text(HANG)
+    pidfile = tmp_path / "term.pid"
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    env = git_env()
+    env["TMPDIR"] = str(tmp)
+    proc = subprocess.Popen(["bash", str(PROVE), "--base-branch", "develop", "--test-cmd", f"python3 {hang_py} {pidfile}"],
+                            cwd=r, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for _ in range(100):
+        if Path(str(pidfile) + ".child").exists():
+            break
+        time.sleep(0.1)
+    assert Path(str(pidfile) + ".child").exists()
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=30)
+    assert proc.returncode == 128 + signal.SIGTERM
+    assert _git(r, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert not list(tmp.iterdir())
+    assert _dead(int(pidfile.read_text())) and _dead(int(Path(str(pidfile) + ".child").read_text()))
