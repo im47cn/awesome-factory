@@ -17,8 +17,8 @@ from pathlib import Path
 STALE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
          "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE")
 ENV = {k: v for k, v in os.environ.items() if k not in STALE}
-TEST_FILE = re.compile(r"src/test/|(^|/)tests?/|(^|/)__tests__/|Test\w*\.(java|kt)$|\w+Tests?\.(java|kt)$"
-                      r"|(^|/)test_\w+\.py$|\w+_test\.\w+$|\w+\.(test|spec)\.[cm]?[jt]sx?$")
+TEST_FILE = re.compile(r"src/test/|(^|/)tests?/|(^|/)__tests__/|(^|/)Test[^/]*\.(java|kt)$|[^/]+Tests?\.(java|kt)$"
+                      r"|(^|/)test_[^/]+\.py$|[^/]+_test\.\w+$|[^/]+\.(test|spec)\.[cm]?[jt]sx?$")
 SIDES = ("base", "head")
 
 
@@ -73,24 +73,40 @@ def tally(path):
 def _kill(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # macOS 组内只剩僵尸时 killpg 报 EPERM，视同组已消失
         pass
     proc.wait()
 
 
+def copy_test(src, root, rel):
+    """拷进 base worktree；路径含符号链接或 realpath 逃出 root 即拒绝（防覆盖工作树外文件）。"""
+    dst, cur = root / rel, root
+    for part in Path(rel).parts:
+        cur /= part
+        if cur.is_symlink():
+            die(f"refusing to copy test file via symlink in base worktree: {rel}")
+    if not dst.resolve().is_relative_to(root.resolve()):
+        die(f"refusing to copy test file outside base worktree: {rel}")
+    dst.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(src, dst)
+
+
 def run_side(wt, cmd, timeout):
     before = reports(wt)
-    proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], cwd=wt, env=ENV, stdin=subprocess.DEVNULL,
-                            stdout=sys.stderr, start_new_session=True)
-    timed_out = False
+    proc, timed_out = None, False
+    # 屏蔽 SIGTERM 到 proc 赋值：否则 Popen 窗口内到达的信号会在构造器抛 SystemExit，漏杀进程组。
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
+        try:
+            proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], cwd=wt, env=ENV, stdin=subprocess.DEVNULL,
+                                    stdout=sys.stderr, start_new_session=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)  # 在 try 内放行，中断落到清理分支
         code = proc.wait(timeout=timeout or None)
     except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill(proc)
-        code = proc.returncode
+        _kill(proc); code = proc.returncode; timed_out = True
     except BaseException:
-        _kill(proc)
+        if proc is not None:
+            _kill(proc)
         raise
     fresh = {p: m for p, m in reports(wt).items() if before.get(p) != m}
     tot = dict.fromkeys(("tests", "failures", "errors"), 0)
@@ -98,21 +114,17 @@ def run_side(wt, cmd, timeout):
         for k, v in (tally(p) or {}).items():
             tot[k] += v
     r = {"code": code, "xml": len(fresh), **tot}
-    if timed_out:
-        r["timeout"] = True
-    return r
+    return {**r, "timeout": True} if timed_out else r
 
 
 def judge(side, sha, label, r):
     ok = not r.get("timeout") and r["tests"] > 0 and (r["code"] != 0 if side == "base" else r["code"] == 0)
-    state = ("timed out" if r.get("timeout") else "no tests ran" if not r["tests"]
-             else "passed" if r["code"] == 0 else "failed")
+    state = "timed out" if r.get("timeout") else "no tests ran" if not r["tests"] else "passed" if r["code"] == 0 else "failed"
     good, bad = {"base": ("RED", "NO-RED"), "head": ("GREEN", "NOT-GREEN")}[side]
     return ok, f"{good if ok else bad} {side} {sha} {label}: {state} (tests={r['tests']})", state
 
 
 def _on_term(signum, frame):
-    signal.signal(signum, signal.SIG_DFL)
     raise SystemExit(128 + signum)
 
 
@@ -125,6 +137,8 @@ def main():
     ap.add_argument("--head-ref", default="HEAD", help="commit under test, for replaying other branches")
     ap.add_argument("--timeout", type=int, default=1800, help="per-side timeout in seconds (0 = no limit; default: 1800)")
     a = ap.parse_args()
+    if a.timeout < 0:
+        die("--timeout must be >= 0")
     signal.signal(signal.SIGTERM, _on_term)
     repo = Path(a.repo)
     head = resolve(repo, a.head_ref)
@@ -145,18 +159,21 @@ def main():
         for side, sha in zip(SIDES, (base, head)):
             git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(tmp / side), sha)
         for f in files:
-            (tmp / "base" / f).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(tmp / "head" / f, tmp / "base" / f)
+            copy_test(tmp / "head" / f, tmp / "base", f)
         runs, oks = {}, {}
         for side, sha in zip(SIDES, (base, head)):
             runs[side] = run_side(tmp / side, a.test_cmd, a.timeout)
             oks[side] = judge(side, sha, label, runs[side])
             print(oks[side][1], flush=True)
     finally:
-        for side in SIDES:
-            git(repo, "worktree", "remove", "--force", str(tmp / side), check=False)
-        git(repo, "worktree", "prune", check=False)
-        shutil.rmtree(tmp, ignore_errors=True)
+        # 清理期间屏蔽 SIGTERM：迟到的信号在清理中抛 SystemExit 会留下 worktree/临时目录。
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            for side in SIDES:
+                git(repo, "worktree", "remove", "--force", str(tmp / side), check=False)
+            git(repo, "worktree", "prune", check=False); shutil.rmtree(tmp, ignore_errors=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     print(f"# test files copied into base ({len(files)}): {', '.join(files)}  [path/name heuristic]")
     for side in SIDES:
