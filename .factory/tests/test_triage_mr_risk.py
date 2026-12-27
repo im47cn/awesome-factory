@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
@@ -55,6 +56,14 @@ def repo(tmp_path):
     return repo
 
 
+def _on_base(repo, files):
+    """把文件提交到 develop 基线并让 feat 快进，用于构造基线已有、feat 上被删/改的场景。"""
+    _git(repo, "checkout", "-q", "develop")
+    _commit(repo, files)
+    _git(repo, "checkout", "-q", "feat")
+    _git(repo, "merge", "-q", "--ff-only", "develop")
+
+
 def _run(repo, *args):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -92,8 +101,42 @@ def test_deleted_test_lines_and_files_are_high(repo):
     _commit(repo, {"docs/user guide.md": None, "docs/moved guide.md": "g\n",  # 重命名不算删除文件
                    "tests/test_app.py": "def test_a():\n    assert 2\n", "tests/test_old.py": None})
     code, out, _ = _run(repo, "feat")
-    assert code == 0 and "Files: 3 (+1 / -3, total 4 lines)\nReasons:\n" \
+    assert code == 0 and "Label: High\nFiles: 3 (+1 / -3, total 4 lines)\nReasons:\n" \
         "  - 删除测试行(-3): tests/test_app.py(-1), tests/test_old.py(-2)\n  - 删除测试文件: tests/test_old.py" in out, out
+
+
+@pytest.mark.parametrize("path,old,new,label,reason", [
+    ("tests/test_c.py", "def test_c():\n    # note\n    # note2\n\n    assert 1\n", "def test_c():\n    assert 1\n",
+     "Low", "仅文档/测试文件(1 个): tests/test_c.py"),  # 只删注释和空行
+    ("tests/TCheck.java", "/**\n * doc\n */\n// note\nclass T { void t() { assertTrue(true); } }\n",
+     "class T { void t() { assertTrue(true); } }\n", "Low", "仅文档/测试文件(1 个): tests/TCheck.java"),
+    ("tests/test_c.py", "def test_c():\n    # note\n    assert 1\n", "def test_c():\n",
+     "High", "删除测试行(-1): tests/test_c.py(-1)"),  # 注释不计，断言照计
+    ("tests/test_c.py", "def test_c():\n    # note\n    assert 1\n", None,
+     "High", "删除测试行(-2): tests/test_c.py(-2)\n  - 删除测试文件: tests/test_c.py"),
+])
+def test_deleted_test_comments_are_not_high_but_code_lines_are(repo, path, old, new, label, reason):
+    _on_base(repo, {path: old})
+    _commit(repo, {path: new})
+    code, out, _ = _run(repo, "feat")
+    assert code == 0 and f"Label: {label}\n" in out and reason in out, out
+
+
+def test_rename_source_paths_do_not_trigger_high(repo):
+    _git(repo, "config", "diff.renames", "false")  # 仓库关掉重命名检测，脚本须显式 -M
+    _on_base(repo, {"src/token.py": "x = 1\n"})
+    _commit(repo, {"src/token.py": None, "src/helper.py": "x = 1\n",
+                   "tests/test_old.py": None, "src/helper2.py": "def test_b():\n    assert 1\n"})
+    code, out, _ = _run(repo, "feat")
+    assert code == 0 and "Label: Medium\nFiles: 2 (+0 / -0, total 0 lines)\nReasons:\n" \
+        "  - 未命中 High 的代码/配置改动(2 个): src/helper.py, src/helper2.py" in out, out
+
+
+def test_renamed_test_file_with_edit_counts_deleted_lines(repo):
+    _commit(repo, {"tests/test_old.py": None, "tests/test_new.py": "def test_b():\n    assert 2\n"})
+    code, out, _ = _run(repo, "feat")
+    assert code == 0 and "Label: High\nFiles: 1 (+1 / -1, total 2 lines)\nReasons:\n" \
+        "  - 删除测试行(-1): tests/test_new.py(-1)" in out, out
 
 
 @pytest.mark.parametrize("path,cat", [
@@ -107,8 +150,8 @@ def test_deleted_test_lines_and_files_are_high(repo):
     (".gitlab-ci.yml", "门禁"), ("JenkinsFile", "门禁"), ("azure-pipelines.yml", "门禁"),
 ])
 def test_sensitive_paths_are_high(path, cat):
-    reasons = _load().classify([(1, 0, path)], [])[1]
-    assert any(r.startswith(f"敏感路径[{cat}") and f"{path}(" in r for r in reasons), (path, cat)
+    label, reasons = _load().classify([(1, 0, path)], [])
+    assert label == "High" and any(r.startswith(f"敏感路径[{cat}") and f"{path}(" in r for r in reasons), (path, cat)
 
 
 @pytest.mark.parametrize("path,label", [  # 敏感词的近似词不升 High；测试/文档路径命名 → Low
@@ -138,6 +181,31 @@ def test_bare_name_prefers_origin_except_head(repo):
     assert "Label: Medium\nFiles: 1 (+1 / -1, total 2 lines)" in _run(repo, "HEAD", "HEAD^")[1]
 
 
+def test_bare_head_dash_branch_uses_origin(repo):
+    _commit(repo, {"app.py": "print(2)\n"})
+    _git(repo, "branch", "HEAD-fix", "HEAD^")  # 本地 HEAD-fix 停在分叉点
+    _git(repo, "update-ref", "refs/remotes/origin/HEAD-fix", "HEAD")  # origin/HEAD-fix 已含 feat
+    code, out, _ = _run(repo, "feat", "HEAD-fix")
+    assert code == 0 and "空 diff（分支相对 base 无净变更，可能已合入）" in out, out
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/HEAD-fix")
+    assert "Label: Medium\nFiles: 1 (+1 / -1, total 2 lines)" in _run(repo, "feat", "HEAD-fix")[1]
+
+
+def test_same_name_tag_takes_priority_over_local_branch(repo):
+    _commit(repo, {"app.py": "print(2)\n"})
+    _git(repo, "-c", "tag.gpgsign=false", "tag", "feat", "develop")  # 同名 tag 指向分叉点，本地 feat 在 tip
+    code, out, _ = _run(repo, "feat", "develop")
+    assert code == 0 and "空 diff（分支相对 base 无净变更，可能已合入）" in out, out
+
+
+def test_non_commit_tag_falls_back_to_local_branch(repo):
+    _commit(repo, {"app.py": "print(2)\n"})
+    blob = _git(repo, "rev-parse", "HEAD:README.md").strip()
+    _git(repo, "-c", "tag.gpgsign=false", "tag", "feat", blob)  # 同名 tag 指向 blob，不是 commit
+    code, out, _ = _run(repo, "feat", "develop")
+    assert code == 0 and "Label: Medium\nFiles: 1 (+1 / -1, total 2 lines)" in out, out
+
+
 @pytest.mark.parametrize("prefix", [[], [sys.executable]], ids=["shebang", "python"])
 def test_json_cli_end_to_end(repo, prefix):
     _commit(repo, {"docs/user guide.md": "g2\n"})
@@ -146,6 +214,23 @@ def test_json_cli_end_to_end(repo, prefix):
     assert json.loads(r.stdout) == {"repo": "r", "branch": "feat", "base": "develop", "label": "Low",
                                     "merge_base": _git(repo, "rev-parse", "HEAD^").strip(), "files": 1, "added": 1,
                                     "deleted": 1, "reasons": ["仅文档/测试文件(1 个): docs/user guide.md"]}
+
+
+def test_non_utf8_path_json_is_valid(repo):
+    # macOS 文件系统不接受非法 UTF-8 字节的路径，走 git plumbing 直接写 index/commit
+    blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"x = 1\n",
+                          capture_output=True, check=True).stdout.strip()
+    info = b"100644 " + blob + b"\tsrc/bad_\xff.py\0"
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], input=info, check=True,
+                   capture_output=True)
+    _git(repo, "commit", "-q", "-m", "bad")
+    bad = os.fsdecode(b"src/bad_\xff.py")
+    r = subprocess.run([sys.executable, str(_SCRIPT), str(repo), "feat", "--json"], capture_output=True)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout.decode("utf-8"))
+    assert data["label"] == "Medium" and data["reasons"][0].endswith(bad), data
+    r = subprocess.run([sys.executable, str(_SCRIPT), str(repo), "feat"], capture_output=True)
+    assert r.returncode == 0 and r.stdout, r.stderr
 
 
 def test_errors_exit_2(repo, tmp_path):
