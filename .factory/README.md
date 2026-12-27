@@ -273,6 +273,26 @@ mutations 时序约束：**全绿证明必须在工作树干净时做**（相对
 再依据证据推进。周界变更（factory-local.json 的 perimeter）后必跑：
 stamp 指纹绑定会宣告旧证据过期（M4，设计 §11.3）。
 
+### prove：修前红 / 修后绿（独立硬门禁，不接 CI / lefthook）
+
+把变更的测试文件拷回基线必须失败、在待合提交必须通过。防篡改用法——只执行已合入的单文件副本（脚本自包含，不依赖同目录其他文件）：
+
+```bash
+git show origin/main:.factory/prove.sh > /tmp/factory-prove.sh
+# 退出码：0=RED+GREEN 同时成立 1=任一不成立 2=用法/环境错误
+bash /tmp/factory-prove.sh --base-branch develop --label DemoTest \
+  --test-cmd "mvn -o -B -ntp -Dantrun.skip=true -pl demo-core -am -Dtest=DemoTest -Dsurefire.failIfNoSpecifiedTests=false test"
+bash /tmp/factory-prove.sh --base-branch develop --head-ref origin/fix/demo --test-cmd "…"   # 回放他人分支
+```
+
+口径：
+- 基线 = `git merge-base <base-branch> <head>`；裸分支名先找 `origin/<名>` 再原样（防本地同名分支过期），sha / 带斜杠 / 全大写 ref（`HEAD`）原样解析。
+- 变更测试文件 = 基线..head 间新增/修改且命中测试命名的文件（`src/test/`、`tests?/`、`*Test.java`、`test_*.py`、`*_test.*`、`*.test.*` 等）；0 个 → exit 2。
+- 两侧各建临时 detached worktree（系统 tmp，退出即 `worktree remove --force` + `prune`）；基线侧只拷测试文件、不拷生产代码——新测试引用新生产代码时基线编译不过 = `no tests ran`，不算红。
+- 只统计本次运行新增/更新的 `TEST-*.xml` / `*junit*.xml`，按 `<testcase>` 计数（surefire 给 JUnit5 `@Nested` 类写的 `<testsuite>` 头计数可为 0，不可信），没有 `<testcase>` 才对 `<testsuite>` 属性求和；无报告或 tests=0 → `no tests ran`。判定看测试命令退出码，XML failures/errors 与退出码不一致只在摘要告警。
+- stdout 前两行是机器判定（`RED`/`NO-RED`、`GREEN`/`NOT-GREEN`），其后 `#` 人读摘要（拷入文件、退出码、XML 数、tests/failures/errors）；测试命令输出走 stderr。只证明已提交内容。
+- 测试命令原样在 worktree 根执行：pom 里 antrun `lefthook install` 之类会改写共享 `.git/hooks`，跑 Maven 前把 exit 0 的 no-op `lefthook` 前置到 PATH（`-Dantrun.skip=true` 不一定挡得住）。
+
 ## 并行测试门（ADR-016：段间 fan-out + 段内保守并行）
 
 `factory-local.json` 可选键 `parallel_gate`——全量门禁的独立段并行执行。
