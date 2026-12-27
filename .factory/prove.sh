@@ -93,12 +93,13 @@ def copy_test(src, root, rel):
 def run_side(wt, cmd, timeout):
     before = reports(wt)
     proc, timed_out = None, False
-    # 屏蔽 SIGTERM 到 proc 赋值：否则 Popen 窗口内到达的信号会在构造器抛 SystemExit，漏杀进程组。
+    # 屏蔽 SIGTERM 到 proc 赋值：否则 Popen 窗口内到达的信号会在构造器抛 SystemExit，漏杀进程组；子进程 preexec 还原掩码避免继承屏蔽。
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
         try:
             proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], cwd=wt, env=ENV, stdin=subprocess.DEVNULL,
-                                    stdout=sys.stderr, start_new_session=True)
+                                    stdout=sys.stderr, start_new_session=True,
+                                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, old_mask))
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)  # 在 try 内放行，中断落到清理分支
         code = proc.wait(timeout=timeout or None)

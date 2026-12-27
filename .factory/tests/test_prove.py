@@ -42,6 +42,7 @@ sys.exit(1 if failed else 0)
 """
 NO_TESTS = ["NO-RED base {a} test_calc: no tests ran (tests=0)",
             "NOT-GREEN head {b} test_calc: no tests ran (tests=0)"]
+MASK_CHECK = "python3 -c 'import signal,sys; sys.exit(3 if signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []) else 0)' && printf '%s' '<testsuite tests=\"1\"><testcase/></testsuite>' > junit.xml"
 
 
 def _git(repo, *args):
@@ -116,8 +117,9 @@ def _prove(tmp_path, cwd, *argv):
     (["--base-branch", "no-such-ref"], [], 2),
     (["--base-branch", "{b}"], [], 2),  # diff 无测试文件
     (["--timeout=-5"], [], 2),  # 负数超时 = 用法错误
+    (["--test-cmd", MASK_CHECK], ["NO-RED base {a} test_calc: passed (tests=1)", "GREEN head {b} test_calc: passed (tests=1)"], 1),
 ], ids=["red-green", "label-from-Dtest", "label-flag", "base-not-red", "head-not-green", "zero-tests-xml",
-        "zero-tests-no-xml", "exit-xml-mismatch", "bad-ref", "no-test-files", "negative-timeout"])
+        "zero-tests-no-xml", "exit-xml-mismatch", "bad-ref", "no-test-files", "negative-timeout", "child-mask"])
 def test_verdicts(repo, runner, tmp_path, case):
     r, shas = repo
     extra, lines, code, *summary = case
@@ -154,10 +156,10 @@ sys.exit(0 if calc.add(1, 1) == 2 else 1)
 
 def _wait_file(p):
     for _ in range(100):
-        if Path(p).exists():
+        if Path(p).is_file() and Path(p).read_bytes():
             return True
         time.sleep(0.1)
-    return Path(p).exists()
+    return Path(p).is_file() and bool(Path(p).read_bytes())
 
 
 def _spawn_prove(r, tmp, cmd, path=None):
