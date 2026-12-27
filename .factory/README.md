@@ -278,20 +278,23 @@ stamp 指纹绑定会宣告旧证据过期（M4，设计 §11.3）。
 把变更的测试文件拷回基线必须失败、在待合提交必须通过。防篡改用法——只执行已合入的单文件副本（脚本自包含，不依赖同目录其他文件）：
 
 ```bash
-git show origin/main:.factory/prove.sh > /tmp/factory-prove.sh
+D=$(mktemp -d) && git show origin/main:.factory/prove.sh > "$D/prove.sh"
 # 退出码：0=RED+GREEN 同时成立 1=任一不成立 2=用法/环境错误
-bash /tmp/factory-prove.sh --base-branch develop --label DemoTest \
-  --test-cmd "mvn -o -B -ntp -Dantrun.skip=true -pl demo-core -am -Dtest=DemoTest -Dsurefire.failIfNoSpecifiedTests=false test"
-bash /tmp/factory-prove.sh --base-branch develop --head-ref origin/fix/demo --test-cmd "…"   # 回放他人分支
+printf '#!/bin/sh\nexit 0\n' > "$D/lefthook" && chmod +x "$D/lefthook"
+# 前置 no-op lefthook 挡住 pom antrun 的 lefthook install；lefthook 钩子/CI 环境下 PATH 可能缺工具目录（mvn/JDK 等），按需显式补全
+PATH="$D:$PATH" bash "$D/prove.sh" --base-branch develop --label DemoTest \
+  --test-cmd "PATH=$D:\$PATH /opt/homebrew/bin/mvn -o -B -ntp -Dantrun.skip=true -pl demo-core -am -Dtest=DemoTest -Dsurefire.failIfNoSpecifiedTests=false test"
+bash "$D/prove.sh" --base-branch develop --head-ref origin/fix/demo --test-cmd "…"   # 回放他人分支
 ```
 
 口径：
 - 基线 = `git merge-base <base-branch> <head>`；裸分支名先找 `origin/<名>` 再原样（防本地同名分支过期），sha / 带斜杠 / 全大写 ref（`HEAD`）原样解析。
-- 变更测试文件 = 基线..head 间新增/修改且命中测试命名的文件（`src/test/`、`tests?/`、`*Test.java`、`test_*.py`、`*_test.*`、`*.test.*` 等）；0 个 → exit 2。
-- 两侧各建临时 detached worktree（系统 tmp，退出即 `worktree remove --force` + `prune`）；基线侧只拷测试文件、不拷生产代码——新测试引用新生产代码时基线编译不过 = `no tests ran`，不算红。
-- 只统计本次运行新增/更新的 `TEST-*.xml` / `*junit*.xml`，按 `<testcase>` 计数（surefire 给 JUnit5 `@Nested` 类写的 `<testsuite>` 头计数可为 0，不可信），没有 `<testcase>` 才对 `<testsuite>` 属性求和；无报告或 tests=0 → `no tests ran`。判定看测试命令退出码，XML failures/errors 与退出码不一致只在摘要告警。
+- 变更测试文件 = 基线..head 间新增/修改且命中测试命名的文件（`src/test/`、`tests?/`、`__tests__/`、`*Test.java`/`*Tests.java`/`Test*.java`（含 `.kt`）、`test_*.py`、`*_test.*`、`*.test.*` 等）；按路径/文件名启发式识别，不解析测试框架；0 个 → exit 2。
+- 两侧各建临时 detached worktree（系统 tmp，退出即 `worktree remove --force` + `prune`；收到 SIGTERM 时先杀测试子进程并清理临时 worktree 再退出 143）；基线侧只拷测试文件、不拷生产代码——新测试引用新生产代码时基线编译不过 = `no tests ran`，不算红。
+- 只统计本次运行新增/更新的 `TEST-*.xml` / `*junit*.xml`，按 `<testcase>` 计数（surefire 给 JUnit5 `@Nested` 类写的 `<testsuite>` 头计数可为 0，不可信），`<skipped>` 不计入已执行数；没有 `<testcase>` 才对 `<testsuite>` 属性求和并减去 skipped；无报告或 tests=0 → `no tests ran`。判定看测试命令退出码，XML failures/errors 与退出码不一致只在摘要告警。
+- 测试命令经 `bash -o pipefail -c` 执行（`mvn test | tee run.log` 之类管道任一环失败都会传出）；每侧独立超时 `--timeout` 秒（默认 1800，0=不限，负数退出 2），超时即杀该侧测试进程组并判 `timed out`（不成立），另一侧仍继续执行。
 - stdout 前两行是机器判定（`RED`/`NO-RED`、`GREEN`/`NOT-GREEN`），其后 `#` 人读摘要（拷入文件、退出码、XML 数、tests/failures/errors）；测试命令输出走 stderr。只证明已提交内容。
-- 测试命令原样在 worktree 根执行：pom 里 antrun `lefthook install` 之类会改写共享 `.git/hooks`，跑 Maven 前把 exit 0 的 no-op `lefthook` 前置到 PATH（`-Dantrun.skip=true` 不一定挡得住）。
+- 测试命令原样在 worktree 根执行：pom 里 antrun `lefthook install` 之类会改写共享 `.git/hooks`，跑 Maven 前把 exit 0 的 no-op `lefthook` 前置到 PATH（`-Dantrun.skip=true` 不一定挡得住；示例见上）。
 
 ## 并行测试门（ADR-016：段间 fan-out + 段内保守并行）
 
